@@ -1,5 +1,5 @@
 use super::{enumerator, AudioLevel, Com};
-use crate::apps::process_path;
+use crate::{apps::process_path, system_panel::SystemPanel};
 use std::{
     ptr::null,
     sync::{Arc, Mutex},
@@ -137,9 +137,10 @@ fn is_spotify_session(session: &IAudioSessionControl) -> bool {
 #[tauri::command]
 pub async fn spotify_volume(
     webview: WebviewWindow,
+    panel: State<'_, SystemPanel>,
     level: Option<f32>,
 ) -> Result<Option<AudioLevel>, String> {
-    if webview.label() != "widget-popup" {
+    if !supports_spotify_volume(webview.label(), panel.start_active()) {
         return Err("Spotify volume is unavailable here.".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -193,6 +194,18 @@ pub async fn spotify_volume(
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())
+}
+
+fn supports_spotify_volume(surface: &str, start_open: bool) -> bool {
+    surface == "widget-popup" || (surface == "system" && start_open)
+}
+
+#[test]
+fn spotify_volume_is_available_in_both_player_surfaces() {
+    assert!(supports_spotify_volume("widget-popup", false));
+    assert!(supports_spotify_volume("system", true));
+    assert!(!supports_spotify_volume("system", false));
+    assert!(!supports_spotify_volume("settings", true));
 }
 
 struct SessionMeter {

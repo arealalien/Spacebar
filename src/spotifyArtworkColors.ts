@@ -1,6 +1,34 @@
+import { useEffect, useState } from 'react';
+
 export interface SpotifyArtworkColors {
   dark: string;
   bright: string;
+}
+
+let lastArtwork: { src: string; colors?: SpotifyArtworkColors } | undefined;
+
+export function useSpotifyArtworkColors(artwork?: string) {
+  const [colors, setColors] = useState(() => lastArtwork?.src === artwork ? lastArtwork?.colors : undefined);
+
+  useEffect(() => {
+    if (!artwork || lastArtwork?.src === artwork) {
+      setColors(artwork ? lastArtwork?.colors : undefined);
+      return;
+    }
+    const src = artwork;
+    const image = new Image();
+    function publish(next?: SpotifyArtworkColors) {
+      lastArtwork = { src, colors: next };
+      setColors(next);
+    }
+    image.onload = () => publish(sampleSpotifyArtwork(image));
+    image.onerror = () => publish();
+    image.src = src;
+    return () => { image.onload = image.onerror = null; };
+  }, [artwork]);
+
+  if (!artwork) return;
+  return lastArtwork?.src === artwork ? lastArtwork.colors : colors;
 }
 
 export function sampleSpotifyArtwork(image: HTMLImageElement): SpotifyArtworkColors | undefined {

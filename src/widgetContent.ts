@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
+import type { CalendarSchedule, OutlookCalendarSettings } from './startCalendar/model';
 
 export interface AgendaEvent {
   id: string;
@@ -29,6 +30,8 @@ export interface WeatherPreferences {
 interface WidgetDocuments {
   'quick-note': string;
   agenda: AgendaEvent[];
+  'calendar-events': CalendarSchedule;
+  'outlook-calendar': OutlookCalendarSettings;
   'quick-tasks': QuickTask[];
   'color-picker': string[];
   weather: WeatherPreferences;
@@ -47,10 +50,12 @@ export function writeWidgetContent<K extends ContentKind>(kind: K, data: WidgetD
   return request;
 }
 
-export function useWidgetContent<K extends ContentKind>(kind: K, onError: (error: unknown) => void) {
+export function useWidgetContent<K extends ContentKind>(kind: K, onError: (error: unknown) => void, enabled = true) {
   const [value, setValue] = useState<WidgetDocuments[K]>();
   const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    if (!enabled) return;
     let alive = true;
     async function open() {
       try {
@@ -66,8 +71,12 @@ export function useWidgetContent<K extends ContentKind>(kind: K, onError: (error
     }
     void open();
     return () => { alive = false; };
-  }, [kind, onError]);
-  return { value, setValue, loading };
+  }, [kind, onError, enabled, attempt]);
+  const retry = () => {
+    setLoading(true);
+    setAttempt(version => version + 1);
+  };
+  return { value, setValue, loading, retry };
 }
 
 export function useAgendaTime(live = true) {

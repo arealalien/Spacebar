@@ -1,9 +1,9 @@
-use crate::widget_popup::WidgetPopup;
+use crate::{outlook_calendar::OutlookCalendarSettings, widget_popup::WidgetPopup};
 use crate::{apps::launch_file, settings::save_json, widgets::valid_color};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     fs,
     io::{self, Write},
@@ -30,6 +30,9 @@ use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 pub enum ContentKind {
     QuickNote,
     Agenda,
+    CalendarNotes,
+    CalendarEvents,
+    OutlookCalendar,
     QuickTasks,
     ColorPicker,
     Weather,
@@ -40,6 +43,9 @@ impl ContentKind {
         match self {
             Self::QuickNote => "quick-note.json",
             Self::Agenda => "agenda.json",
+            Self::CalendarNotes => "calendar-notes.json",
+            Self::CalendarEvents => "calendar-events.json",
+            Self::OutlookCalendar => "outlook-calendar.json",
             Self::QuickTasks => "quick-tasks.json",
             Self::ColorPicker => "color-picker.json",
             Self::Weather => "weather.json",
@@ -103,6 +109,183 @@ fn web_link(link: &str) -> Option<Url> {
     (matches!(url.scheme(), "http" | "https") && url.host().is_some()).then_some(url)
 }
 
+fn valid_calendar_date(date: &str) -> bool {
+    let mut parts = date.split('-');
+    let number = |part: Option<&str>, digits| {
+        part.filter(|value| value.len() == digits && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u32>().ok())
+    };
+    let (Some(year), Some(month), Some(day), None) = (
+        number(parts.next(), 4),
+        number(parts.next(), 2),
+        number(parts.next(), 2),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 => 28 + u32::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&day)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEvent {
+    id: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label_id: Option<String>,
+    #[serde(default)]
+    details: String,
+    start: String,
+    end: String,
+    all_day: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CalendarColor {
+    #[default]
+    Violet,
+    Sky,
+    Mint,
+    Amber,
+    Rose,
+    Slate,
+}
+
+impl CalendarColor {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Violet => "Violet",
+            Self::Sky => "Blue",
+            Self::Mint => "Mint",
+            Self::Amber => "Amber",
+            Self::Rose => "Rose",
+            Self::Slate => "Slate",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct CalendarLabel {
+    id: String,
+    name: String,
+    color: CalendarColor,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct CalendarSchedule {
+    events: Vec<CalendarEvent>,
+    labels: Vec<CalendarLabel>,
+}
+
+impl Default for CalendarSchedule {
+    fn default() -> Self {
+        use CalendarColor::*;
+        let labels = [
+            ("work", "Work", Sky),
+            ("personal", "Personal", Violet),
+            ("focus", "Focus", Mint),
+            ("appointments", "Appointments", Amber),
+            ("reminders", "Reminders", Rose),
+        ]
+        .into_iter()
+        .map(|(id, name, color)| CalendarLabel {
+            id: format!("preset-{id}"),
+            name: name.into(),
+            color,
+        })
+        .collect();
+        Self { events: Vec::new(), labels }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredCalendar {
+    Schedule(CalendarSchedule),
+    Legacy(Vec<LegacyCalendarEvent>),
+}
+
+#[derive(Deserialize)]
+struct LegacyCalendarEvent {
+    #[serde(flatten)]
+    event: CalendarEvent,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    color: CalendarColor,
+}
+
+impl CalendarSchedule {
+    fn from_legacy(legacy: Vec<LegacyCalendarEvent>) -> Self {
+        let mut schedule = Self::default();
+        for LegacyCalendarEvent { mut event, label, color } in legacy {
+            let name = label.trim();
+            if !name.is_empty() || color != CalendarColor::Slate {
+                let name = if name.is_empty() { color.label() } else { name };
+                let folded = name.to_lowercase();
+                let existing = schedule.labels.iter().find(|entry| entry.color == color && entry.name.to_lowercase() == folded);
+                let id = match existing {
+                    Some(entry) => entry.id.clone(),
+                    None => {
+                        let id = format!("legacy-{}", schedule.labels.len());
+                        schedule.labels.push(CalendarLabel { id: id.clone(), name: name.into(), color });
+                        id
+                    }
+                };
+                event.label_id = Some(id);
+            }
+            schedule.events.push(event);
+        }
+        schedule
+    }
+
+    fn valid(&self) -> bool {
+        let mut labels = HashSet::new();
+        if !self.labels.iter().all(|label| {
+            !label.id.is_empty() && label.id.len() <= 128 && labels.insert(label.id.as_str())
+                && !label.name.trim().is_empty() && label.name.chars().count() <= 40
+        }) {
+            return false;
+        }
+        let mut events = HashSet::new();
+        self.events.iter().all(|event| {
+            event.valid() && events.insert(&event.id)
+                && event.label_id.as_deref().is_none_or(|id| labels.contains(id))
+        })
+    }
+}
+
+fn valid_calendar_timestamp(value: &str) -> bool {
+    let Some((date, time)) = value.split_once('T') else { return false; };
+    let Some((hour, minute)) = time.split_once(':') else { return false; };
+    let valid = |value: &str, maximum| {
+        value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_digit())
+            && value.parse::<u8>().is_ok_and(|number| number <= maximum)
+    };
+    valid_calendar_date(date) && valid(hour, 23) && valid(minute, 59)
+}
+
+impl CalendarEvent {
+    fn valid(&self) -> bool {
+        let dates_valid = if self.all_day {
+            valid_calendar_date(&self.start) && valid_calendar_date(&self.end) && self.end >= self.start
+        } else {
+            valid_calendar_timestamp(&self.start) && valid_calendar_timestamp(&self.end) && self.end > self.start
+        };
+        dates_valid && !self.id.is_empty() && self.id.len() <= 128
+            && !self.title.trim().is_empty() && self.title.chars().count() <= 120
+            && self.details.chars().count() <= 2000
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct QuickTask {
     id: String,
@@ -141,6 +324,9 @@ impl WeatherPreferences {
 pub enum WidgetContent {
     QuickNote(String),
     Agenda(Vec<AgendaEvent>),
+    CalendarNotes(BTreeMap<String, String>),
+    CalendarEvents(CalendarSchedule),
+    OutlookCalendar(OutlookCalendarSettings),
     QuickTasks(Vec<QuickTask>),
     ColorPicker(Vec<String>),
     Weather(WeatherPreferences),
@@ -254,12 +440,43 @@ impl WidgetContentStore {
 
     fn read<T: DeserializeOwned + Default>(&self, kind: ContentKind) -> Result<T, String> {
         let _access = self.access.lock().map_err(|error| error.to_string())?;
+        Ok(self.read_saved(kind)?.unwrap_or_default())
+    }
+
+    fn read_saved<T: DeserializeOwned>(&self, kind: ContentKind) -> Result<Option<T>, String> {
         match fs::read(self.directory.join(kind.file())) {
             Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
                 .map_err(|error| format!("Couldn’t read the saved widget content. {error}")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("Couldn’t read the saved widget content. {error}")),
         }
+    }
+
+    fn read_calendar_events(&self) -> Result<CalendarSchedule, String> {
+        let _access = self.access.lock().map_err(|error| error.to_string())?;
+        match self.read_saved(ContentKind::CalendarEvents)? {
+            Some(StoredCalendar::Schedule(schedule)) => return Ok(schedule),
+            Some(StoredCalendar::Legacy(events)) => return Ok(CalendarSchedule::from_legacy(events)),
+            None => {}
+        }
+        // Once the event document is saved, even an empty event list takes precedence over old notes.
+        let notes: BTreeMap<String, String> = self.read_saved(ContentKind::CalendarNotes)?.unwrap_or_default();
+        let legacy = notes.into_iter().map(|(day, details)| LegacyCalendarEvent {
+            event: CalendarEvent {
+                id: format!("note:{day}"),
+                title: details.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Calendar note")
+                    .chars().take(120).collect(),
+                label_id: None,
+                details,
+                start: day.clone(),
+                end: day,
+                all_day: true,
+            },
+            label: "Note".into(),
+            color: CalendarColor::Violet,
+        }).collect();
+        Ok(CalendarSchedule::from_legacy(legacy))
     }
 
     fn write(&self, content: &WidgetContent) -> Result<(), String> {
@@ -284,6 +501,18 @@ impl WidgetContentStore {
                 }
                 save_json(&path(Agenda), events)
             }
+            WidgetContent::CalendarNotes(notes) => {
+                if !notes.iter().all(|(date, note)| {
+                    valid_calendar_date(date) && !note.trim().is_empty() && note.chars().count() <= 2000
+                }) {
+                    return Err("Calendar notes need a valid date and up to 2,000 characters.".into());
+                }
+                save_json(&path(CalendarNotes), notes)
+            }
+            WidgetContent::CalendarEvents(schedule) if schedule.valid() => save_json(&path(CalendarEvents), schedule),
+            WidgetContent::CalendarEvents(_) => Err("Check the event’s title, label, and start and end times.".into()),
+            WidgetContent::OutlookCalendar(settings) if settings.valid() => save_json(&path(OutlookCalendar), settings),
+            WidgetContent::OutlookCalendar(_) => Err("Enter the published ICS link from Outlook.".into()),
             WidgetContent::QuickTasks(tasks) => {
                 if tasks.len() > 128 {
                     return Err("Quick Tasks can hold up to 128 tasks.".into());
@@ -314,7 +543,7 @@ impl WidgetContentStore {
     }
 }
 
-fn require_panel(source: &WebviewWindow) -> Result<(), String> {
+pub(crate) fn require_panel(source: &WebviewWindow) -> Result<(), String> {
     if source.label() != "system" {
         return Err("Open the widget’s panel first.".into());
     }
@@ -489,6 +718,75 @@ mod drawing_tests {
     }
 }
 
+#[test]
+fn calendar_notes_survive_reopening_and_keep_leap_day_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = WidgetContentStore::new(directory.path().to_owned());
+    let first = BTreeMap::from([
+        ("2028-02-29".into(), "Bring the folder\nCall at noon".into()),
+        ("2028-03-01".into(), "Finish the draft".into()),
+    ]);
+    store.write(&WidgetContent::CalendarNotes(first.clone())).unwrap();
+    let reopened = WidgetContentStore::new(directory.path().to_owned());
+    let mut notes: BTreeMap<String, String> = reopened.read(ContentKind::CalendarNotes).unwrap();
+    assert_eq!(notes, first);
+    notes.insert("2029-02-29".into(), "Invalid leap date".into());
+    assert!(reopened.write(&WidgetContent::CalendarNotes(notes)).is_err());
+    let mut saved = first;
+    saved.remove("2028-02-29");
+    reopened.write(&WidgetContent::CalendarNotes(saved.clone())).unwrap();
+    assert_eq!(store.read::<BTreeMap<String, String>>(ContentKind::CalendarNotes).unwrap(), saved);
+}
+
+#[test]
+fn migrates_calendar_notes_and_saves_timed_events_without_reviving_deleted_notes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = WidgetContentStore::new(directory.path().to_owned());
+    let details = "Pack the bag\nMeet at the station".to_string();
+    store.write(&WidgetContent::CalendarNotes(BTreeMap::from([("2028-02-29".into(), details.clone())]))).unwrap();
+    let mut schedule = store.read_calendar_events().unwrap();
+    let event = &mut schedule.events[0];
+    assert_eq!(event.title, "Pack the bag");
+    assert_eq!(event.details, details);
+    assert_eq!(event.start, "2028-02-29");
+    assert!(event.all_day);
+    assert!(schedule.labels.iter().any(|label| Some(&label.id) == event.label_id.as_ref() && label.name == "Note"));
+    event.all_day = false;
+    event.start = "2028-02-29T09:00".into();
+    event.end = "2028-02-29T08:00".into();
+    assert!(store.write(&WidgetContent::CalendarEvents(schedule.clone())).is_err());
+    schedule.events[0].end = "2028-02-29T10:00".into();
+    store.write(&WidgetContent::CalendarEvents(schedule)).unwrap();
+    assert_eq!(store.read_calendar_events().unwrap().events[0].end, "2028-02-29T10:00");
+    store.write(&WidgetContent::CalendarEvents(CalendarSchedule::default())).unwrap();
+    assert!(WidgetContentStore::new(directory.path().to_owned()).read_calendar_events().unwrap().events.is_empty());
+}
+
+#[test]
+fn calendar_migrates_existing_labels_and_keeps_event_links_after_customization() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = WidgetContentStore::new(directory.path().to_owned());
+    let old_events = [("a", "Work", "sky"), ("b", "work", "sky"), ("c", "Work", "rose")].map(|(id, label, color)| {
+        json!({ "id": id, "title": id, "label": label, "color": color, "start": "2028-02-29", "end": "2028-02-29", "allDay": true })
+    });
+    save_json(&store.directory.join(ContentKind::CalendarEvents.file()), &old_events).unwrap();
+    let mut schedule = store.read_calendar_events().unwrap();
+    assert_eq!(schedule.events[0].label_id, schedule.events[1].label_id);
+    assert_ne!(schedule.events[0].label_id, schedule.events[2].label_id);
+    let work = schedule.labels.iter_mut().find(|label| label.id == "preset-work").unwrap();
+    work.name = "Office".into();
+    work.color = CalendarColor::Mint;
+    store.write(&WidgetContent::CalendarEvents(schedule)).unwrap();
+    let mut reopened = store.read_calendar_events().unwrap();
+    let label = reopened.labels.iter().find(|label| Some(&label.id) == reopened.events[0].label_id.as_ref()).unwrap();
+    assert_eq!(label.name, "Office");
+    assert!(label.color == CalendarColor::Mint);
+    reopened.events[0].label_id = Some("missing".into());
+    assert!(store.write(&WidgetContent::CalendarEvents(reopened)).is_err());
+}
+
 #[tauri::command]
 pub async fn read_widget_content(
     app: AppHandle,
@@ -505,6 +803,9 @@ pub async fn read_widget_content(
         match kind {
             ContentKind::QuickNote => store.read(kind).map(WidgetContent::QuickNote),
             ContentKind::Agenda => store.read(kind).map(WidgetContent::Agenda),
+            ContentKind::CalendarNotes => store.read(kind).map(WidgetContent::CalendarNotes),
+            ContentKind::CalendarEvents => store.read_calendar_events().map(WidgetContent::CalendarEvents),
+            ContentKind::OutlookCalendar => store.read(kind).map(WidgetContent::OutlookCalendar),
             ContentKind::QuickTasks => store.read(kind).map(WidgetContent::QuickTasks),
             ContentKind::ColorPicker => store.read(kind).map(WidgetContent::ColorPicker),
             ContentKind::Weather => store.read(kind).map(WidgetContent::Weather),

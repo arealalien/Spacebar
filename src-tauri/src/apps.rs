@@ -786,6 +786,15 @@ impl AppCatalog {
             .is_ok_and(|catalog| catalog.apps.iter().any(|app| app.id == id))
     }
 
+    pub(crate) fn saved_dock_app_ids(&self) -> Vec<(String, String)> {
+        self.0.lock().map_or_else(
+            |_| Vec::new(),
+            |catalog| {
+                catalog.apps.iter().map(|app| (app.id.clone(), app.order_id())).collect()
+            },
+        )
+    }
+
     pub(crate) fn preview_source(&self, app_id: &str) -> Result<PreviewSource, String> {
         let catalog = self.0.lock().map_err(|error| error.to_string())?;
         let app = catalog

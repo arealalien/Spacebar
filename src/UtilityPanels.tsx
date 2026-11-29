@@ -6,14 +6,20 @@ import { useWidgetContent, writeWidgetContent, type QuickTask } from './widgetCo
 
 type PanelProps = { onError: (error: unknown) => void };
 
-export function QuickTasks({ onError }: PanelProps) {
-  const { value: tasks, setValue, loading } = useWidgetContent('quick-tasks', onError);
+const previewTasks: QuickTask[] = [
+  { id: 'preview-plan', title: 'Plan the week', done: false },
+  { id: 'preview-notes', title: 'Review notes', done: true },
+];
+
+export function QuickTasks({ onError, autoFocus = true, specimen = false }: PanelProps & { autoFocus?: boolean; specimen?: boolean }) {
+  const { value, setValue, loading } = useWidgetContent('quick-tasks', onError, !specimen);
+  const tasks = specimen ? previewTasks : value;
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
   async function save(next: QuickTask[]) {
-    if (saving) return false;
+    if (specimen || saving) return false;
     setSaving(true);
     onError('');
     try {
@@ -42,7 +48,7 @@ export function QuickTasks({ onError }: PanelProps) {
         }
       });
     }}>
-      <input ref={input} type="text" placeholder="Add a task…" aria-label="New task" autoFocus maxLength={160}
+      <input ref={input} type="text" placeholder="Add a task…" aria-label="New task" autoFocus={autoFocus && !specimen} maxLength={160}
         value={draft} onChange={(event) => setDraft(event.currentTarget.value)} />
       <button type="submit" className="utility-icon-button" aria-label="Add task" title="Add task"
         disabled={!draft.trim() || saving || tasks.length >= 128}><Plus size={17} aria-hidden="true" /></button>

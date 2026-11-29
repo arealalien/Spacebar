@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { readBrowserDock, writeBrowserDock } from './dockStorage';
+import { legacyWidgetStorageKey, readBrowserDock, writeBrowserDock } from './dockStorage';
+import { hasLegacySpacebarStart } from './widgetCatalog';
 
 export type DockEdge = 'bottom' | 'top' | 'left' | 'right';
 export const verticalDock = (edge: DockEdge) => edge === 'left' || edge === 'right';
@@ -51,6 +52,8 @@ export interface Settings {
   autoHide: boolean;
   replaceTaskbar: boolean;
   replaceWindowsStart: boolean;
+  startMenuKind: 'native' | 'spacebar';
+  startMenuLayout: 'compact' | 'full-screen';
   revealDuration: number;
   revealAnimation: 'easing' | 'bounce';
   bounceAmount: number;
@@ -83,6 +86,7 @@ export const defaults: Settings = {
   iconSize: 46, spacing: 10, padding: 8, offset: 12, zoom: 1.55, falloff: 2.1, duration: 420,
   magnify: true, names: true, previews: true, previewDisplay: 'window', indicators: true, notificationBadges: 'dot',
   hideSettingsIcon: false, hideInFullscreen: true, autoHide: false, replaceTaskbar: true, replaceWindowsStart: false,
+  startMenuKind: 'native', startMenuLayout: 'compact',
   revealDuration: 260, revealAnimation: 'easing', bounceAmount: 35,
   material: 'tinted', spotifyFrosted: true, tintColor: '#c8b6ff', dockSnow: false,
   accent: 'purple',
@@ -138,14 +142,16 @@ export function readSettings(): Promise<Settings> {
 
 export function browserSettings(): Settings {
   try {
-    const stored = readBrowserDock().settings ?? JSON.parse(localStorage.getItem(settingsStorageKey) ?? 'null') ?? {};
-    return normalizeSettings(stored);
+    const dock = readBrowserDock();
+    const stored = dock.settings ?? JSON.parse(localStorage.getItem(settingsStorageKey) ?? 'null') ?? {};
+    const widgets = dock.widgets ?? JSON.parse(localStorage.getItem(legacyWidgetStorageKey) ?? 'null');
+    return normalizeSettings(stored, widgets?.items);
   } catch {
     return defaults;
   }
 }
 
-export function normalizeSettings(value: unknown): Settings {
+export function normalizeSettings(value: unknown, items?: Parameters<typeof hasLegacySpacebarStart>[0]): Settings {
   const stored = typeof value === 'object' && value ? value as Record<string, unknown> : {};
   const material = stored.material === 'midnight' || stored.material === 'clear' || stored.material === 'spotify' ? stored.material : 'tinted';
   const oldAccent = typeof stored.accent === 'string' && Object.hasOwn(legacyAccents, stored.accent)
@@ -161,6 +167,9 @@ export function normalizeSettings(value: unknown): Settings {
     spotifyFrosted: stored.spotifyFrosted !== false,
     dockSnow: stored.dockSnow === true,
     hideInFullscreen: stored.hideInFullscreen !== false,
+    startMenuKind: stored.startMenuKind === 'native' || stored.startMenuKind === 'spacebar'
+      ? stored.startMenuKind : items && hasLegacySpacebarStart(items) ? 'spacebar' : defaults.startMenuKind,
+    startMenuLayout: stored.startMenuLayout === 'full-screen' ? 'full-screen' : defaults.startMenuLayout,
     padding: typeof padding === 'number' && Number.isFinite(padding)
       ? Math.min(dockPaddingRange.max, Math.max(dockPaddingRange.min, Math.round(padding)))
       : defaults.padding,

@@ -1,9 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from 'react';
-import { desktop, normalizeHexColor, settingsStorageKey, type DockApp } from './model';
-import { browserWidgetsChanged, dockStorageKey, readBrowserDock, writeBrowserDock } from './dockStorage';
-import { isClockKind, isLayoutWidget, isStartWidget, isWidgetContainer, repeatableWidget, type WidgetKind } from './widgetCatalog';
+import { browserSettings, desktop, normalizeHexColor, settingsStorageKey, type DockApp } from './model';
+import { browserWidgetsChanged, dockStorageKey, legacyWidgetStorageKey, readBrowserDock, writeBrowserDock } from './dockStorage';
+import { hasLegacySpacebarStart, isClockKind, isLayoutWidget, isStartWidget, isWidgetContainer, repeatableWidget, type WidgetKind } from './widgetCatalog';
 import type { ImageWidgetOptions } from './imageWidgetStorage';
 export { widgetNames, type WidgetKind } from './widgetCatalog';
 
@@ -29,20 +29,29 @@ export interface WidgetItem extends Partial<AudioVisualizerOptions> {
   image?: ImageWidgetOptions;
 }
 
-type StoredWidgetItem = Omit<WidgetItem, 'kind' | 'children'> & {
-  kind: WidgetItem['kind'] | 'clock-outline' | 'desk-pet';
+export type StoredWidgetItem = Omit<WidgetItem, 'kind' | 'children'> & {
+  kind: WidgetItem['kind'] | 'clock-outline' | 'desk-pet' | 'spacebar-start';
   children?: StoredWidgetItem[];
 };
 
 export function migrateWidgetItems(items: StoredWidgetItem[]): WidgetItem[] {
-  return items.flatMap(({ kind, children, ...item }) => {
-    if (kind === 'desk-pet') return [];
-    return [{
-      ...item, kind: kind === 'clock-outline' ? 'clock-plain' : kind,
-      frame: kind === 'clock-outline' ? item.frame ?? true : item.frame,
-      children: children && migrateWidgetItems(children),
-    }];
-  });
+  const legacySpacebar = hasLegacySpacebarStart(items);
+  let keptStart = false;
+  function migrate(entries: StoredWidgetItem[]): WidgetItem[] {
+    return entries.flatMap(({ kind, children, ...item }) => {
+      if (kind === 'desk-pet' || (legacySpacebar && kind === 'start')) return [];
+      if (kind === 'spacebar-start') {
+        if (keptStart) return [];
+        keptStart = true;
+      }
+      return [{
+        ...item, kind: kind === 'clock-outline' ? 'clock-plain' : kind === 'spacebar-start' ? 'start' : kind,
+        frame: kind === 'clock-outline' ? item.frame ?? true : item.frame,
+        children: children && migrate(children),
+      }];
+    });
+  }
+  return migrate(items);
 }
 
 type AppearanceOption = 'background' | 'frame';
@@ -260,14 +269,13 @@ export type WidgetDragSource = { type: 'new'; kind: WidgetKind } | { type: 'item
 export interface WidgetDrag extends WidgetTarget { source: WidgetDragSource; x: number; y: number; inside: boolean; finished: boolean; cancelled: boolean }
 
 export const initialWidgets: WidgetItem[] = [{ id: 'apps-row', kind: 'apps' }];
-const storageKey = 'spacebar.widgets';
 
 export function browserLayout(): WidgetLayout {
   const saved = readBrowserDock().widgets;
   if (saved) return { ...saved, items: migrateWidgetItems(saved.items) };
   let layout: WidgetLayout = { revision: 0, items: initialWidgets };
   try {
-    const legacy: WidgetLayout | null = JSON.parse(localStorage.getItem(storageKey) ?? 'null');
+    const legacy: WidgetLayout | null = JSON.parse(localStorage.getItem(legacyWidgetStorageKey) ?? 'null');
     if (legacy) layout = { ...legacy, items: migrateWidgetItems(legacy.items) };
     if (JSON.parse(localStorage.getItem(settingsStorageKey) ?? 'null')?.widgetSize !== 'large') return layout;
     let updated = false;
@@ -280,7 +288,7 @@ export function browserLayout(): WidgetLayout {
     const items = layout.items.map(migrate);
     if (updated) {
       layout = { revision: layout.revision + 1, items };
-      writeBrowserDock({ widgets: layout });
+      writeBrowserDock({ settings: browserSettings(), widgets: layout });
     }
   } catch { /* Keep the layout already read, even if the migration cannot be saved. */ }
   return layout;
@@ -333,7 +341,7 @@ async function saveWidgetEdit(edit: (items: WidgetItem[]) => WidgetItem[]) {
     const current = browserLayout();
     const items = edit(current.items);
     if (items !== current.items) {
-      writeBrowserDock({ widgets: { revision: current.revision + 1, items } });
+      writeBrowserDock({ settings: browserSettings(), widgets: { revision: current.revision + 1, items } });
     }
     return;
   }

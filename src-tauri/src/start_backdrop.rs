@@ -9,7 +9,43 @@ use windows_sys::Win32::{
     },
 };
 
-pub(crate) fn capture(bounds: RECT) -> Option<String> {
+pub(crate) struct BackdropCapture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    full_screen: bool,
+}
+
+impl BackdropCapture {
+    pub(crate) fn encode(self) -> Option<String> {
+        let blurred = if self.full_screen {
+            let rgb = self
+                .pixels
+                .chunks_exact(4)
+                .flat_map(|bgra| [bgra[2], bgra[1], bgra[0]])
+                .collect();
+            let capture = image::RgbImage::from_raw(self.width, self.height, rgb)?;
+            image::imageops::blur(&capture, 4.8).into_raw()
+        } else {
+            soften(&self.pixels, self.width as usize, self.height as usize)
+        };
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, self.width, self.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .ok()?
+            .write_image_data(&blurred)
+            .ok()?;
+        Some(format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(encoded)
+        ))
+    }
+}
+
+pub(crate) fn capture(bounds: RECT, full_screen: bool) -> Option<BackdropCapture> {
     let source_width = bounds.right - bounds.left;
     let source_height = bounds.bottom - bounds.top;
     if source_width <= 0 || source_height <= 0 {
@@ -17,23 +53,15 @@ pub(crate) fn capture(bounds: RECT) -> Option<String> {
     }
     // Only a small, softened image is passed to the Start window.
     let longest = source_width.max(source_height);
-    let width = (source_width * 56 / longest).max(1);
-    let height = (source_height * 56 / longest).max(1);
-    let pixels = sample(bounds, width, height)?;
-    let blurred = soften(&pixels, width as usize, height as usize);
-    let mut encoded = Vec::new();
-    let mut encoder = png::Encoder::new(&mut encoded, width as u32, height as u32);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .ok()?
-        .write_image_data(&blurred)
-        .ok()?;
-    Some(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(encoded)
-    ))
+    let sample_size = if full_screen { 224 } else { 56 };
+    let width = (source_width * sample_size / longest).max(1);
+    let height = (source_height * sample_size / longest).max(1);
+    Some(BackdropCapture {
+        width: width as u32,
+        height: height as u32,
+        pixels: sample(bounds, width, height)?,
+        full_screen,
+    })
 }
 
 fn sample(bounds: RECT, width: i32, height: i32) -> Option<Vec<u8>> {
@@ -120,4 +148,36 @@ fn soften(pixels: &[u8], width: usize, height: usize) -> Vec<u8> {
         }
     }
     output
+}
+
+#[test]
+fn full_screen_backdrop_blends_a_hard_edge_and_preserves_rgb_order() {
+    let (width, height) = (64, 12);
+    let pixels = (0..width * height)
+        .flat_map(|pixel| {
+            if pixel % width < width / 2 {
+                [0, 0, 255, 0]
+            } else {
+                [255, 0, 0, 0]
+            }
+        })
+        .collect();
+    let capture = BackdropCapture {
+        width,
+        height,
+        pixels,
+        full_screen: true,
+    };
+    let url = capture.encode().unwrap();
+    let encoded = STANDARD
+        .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    let image = image::load_from_memory(&encoded).unwrap().into_rgb8();
+    assert_eq!(image.dimensions(), (width, height));
+    assert_eq!(image.get_pixel(0, height / 2).0, [255, 0, 0]);
+    assert_eq!(image.get_pixel(width - 1, height / 2).0, [0, 0, 255]);
+    let [red, green, blue] = image.get_pixel(width / 2, height / 2).0;
+    assert!(red.abs_diff(blue) < 35);
+    assert!(u16::from(red) + u16::from(blue) >= 254);
+    assert_eq!(green, 0);
 }

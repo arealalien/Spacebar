@@ -186,6 +186,22 @@ pub(crate) enum PreviewDisplay {
     Dock,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum StartMenuLayout {
+    #[default]
+    Compact,
+    FullScreen,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StartMenuKind {
+    #[default]
+    Native,
+    Spacebar,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -205,6 +221,9 @@ pub struct Settings {
     pub hide_in_fullscreen: bool,
     pub replace_taskbar: bool,
     pub replace_windows_start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) start_menu_kind: Option<StartMenuKind>,
+    pub(crate) start_menu_layout: StartMenuLayout,
     pub reveal_duration: u32,
     reveal_animation: RevealAnimation,
     bounce_amount: u32,
@@ -244,6 +263,8 @@ impl Default for Settings {
             hide_in_fullscreen: true,
             replace_taskbar: true,
             replace_windows_start: false,
+            start_menu_kind: None,
+            start_menu_layout: StartMenuLayout::default(),
             reveal_duration: 260,
             reveal_animation: RevealAnimation::Easing,
             bounce_amount: 35,
@@ -267,6 +288,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn start_menu_kind(self) -> StartMenuKind {
+        self.start_menu_kind.unwrap_or_default()
+    }
+
+    pub(crate) fn migrate_start_menu(&mut self, legacy_spacebar: bool) {
+        self.start_menu_kind.get_or_insert(if legacy_spacebar {
+            StartMenuKind::Spacebar
+        } else {
+            StartMenuKind::Native
+        });
+    }
+
     pub(crate) fn legacy_app_appearance(self) -> AppAppearance {
         let (theme, tint) = match self.accent {
             Accent::Red => (AppTheme::System, [239, 102, 108]),
@@ -313,6 +346,15 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_settings_open_compact_start_and_full_screen_persists() {
+        let older: Settings = serde_json::from_str(r#"{"replaceWindowsStart":true}"#).unwrap();
+        assert_eq!(older.start_menu_layout, StartMenuLayout::Compact);
+        let full: Settings = serde_json::from_str(r#"{"startMenuLayout":"full-screen"}"#).unwrap();
+        assert_eq!(full.start_menu_layout, StartMenuLayout::FullScreen);
+        assert_eq!(serde_json::to_value(full).unwrap()["startMenuLayout"], "full-screen");
+    }
 
     #[test]
     fn appearance_amounts_default_for_older_preferences_and_stay_in_range() {

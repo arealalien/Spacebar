@@ -40,6 +40,7 @@ pub(crate) enum Kind {
     ClockTwilight,
     ClockFlip,
     DayProgress,
+    CountdownTimer,
     QuickNote,
     DrawingPad,
     Image,
@@ -74,7 +75,8 @@ pub(crate) enum Kind {
     NotificationSettings,
     Capture,
     Start,
-    SpacebarStart,
+    #[serde(rename = "spacebar-start")]
+    LegacySpacebarStart,
     Folder,
     WidgetGroup,
     WidgetTray,
@@ -95,7 +97,7 @@ impl Kind {
     pub fn supports_surface(self) -> bool {
         !matches!(
             self,
-            Self::Start | Self::SpacebarStart | Self::Spacer | Self::Divider | Self::Image
+            Self::Start | Self::LegacySpacebarStart | Self::Spacer | Self::Divider | Self::Image
         )
     }
 
@@ -217,6 +219,46 @@ pub struct Item {
     colors: BTreeMap<ColorChannel, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     children: Vec<Item>,
+}
+
+impl Item {
+    pub(crate) fn visit_mut<E>(
+        items: &mut [Self],
+        visit: &mut impl FnMut(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for item in items {
+            visit(item)?;
+            Self::visit_mut(&mut item.children, visit)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn image_mut(&mut self) -> Option<&mut ImageWidget> {
+        self.image.as_mut()
+    }
+
+    pub(crate) fn prepare_for_sharing(&mut self, new_id: bool) {
+        self.launch_path = None;
+        if new_id {
+            self.id = uuid::Uuid::new_v4().to_string();
+        }
+        if self.kind != Kind::App {
+            self.app_id = None;
+            self.icon = None;
+        }
+    }
+
+    pub(crate) fn map_app_id(&mut self, map: impl FnOnce(&str) -> Option<String>) {
+        if self.kind == Kind::App {
+            self.app_id = self.app_id.as_deref()
+                .and_then(map)
+                .or_else(|| Some(format!("unavailable:{}", self.id)));
+        }
+    }
+
+    pub(crate) fn app_id(&self) -> Option<&str> {
+        self.app_id.as_deref().filter(|_| self.kind == Kind::App)
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -374,30 +416,47 @@ pub(crate) fn valid_layout(items: &[Item]) -> bool {
     true
 }
 
-pub(crate) fn migrate_widget_items(items: &mut Vec<Item>) {
-    items.retain(|item| item.kind != Kind::RemovedDeskPet);
-    for item in items {
-        if item.kind == Kind::ClockOutline {
-            item.kind = Kind::ClockPlain;
-            item.frame.get_or_insert(true);
-        }
-        migrate_widget_items(&mut item.children);
+pub(crate) fn migrate_widget_items(items: &mut Vec<Item>) -> bool {
+    fn visit(items: &mut Vec<Item>, legacy_spacebar: bool, kept_start: &mut bool) {
+        items.retain_mut(|item| {
+            match item.kind {
+                Kind::RemovedDeskPet => return false,
+                Kind::Start if legacy_spacebar => return false,
+                Kind::LegacySpacebarStart => {
+                    if std::mem::replace(kept_start, true) {
+                        return false;
+                    }
+                    item.kind = Kind::Start;
+                }
+                Kind::ClockOutline => {
+                    item.kind = Kind::ClockPlain;
+                    item.frame.get_or_insert(true);
+                }
+                _ => {}
+            }
+            visit(&mut item.children, legacy_spacebar, kept_start);
+            true
+        });
     }
+    let legacy_spacebar = widget_entries(items).any(|(item, _)| item.kind == Kind::LegacySpacebarStart);
+    let mut kept_start = false;
+    visit(items, legacy_spacebar, &mut kept_start);
+    legacy_spacebar
 }
 
 impl Layout {
-    pub(crate) fn uses_spacebar_start(&self) -> bool {
-        widget_entries(&self.items).any(|(item, _)| item.kind == Kind::SpacebarStart)
+    pub(crate) fn uses_start(&self) -> bool {
+        widget_entries(&self.items).any(|(item, _)| item.kind == Kind::Start)
     }
 
-    pub(crate) fn load_legacy(directory: &Path) -> Self {
+    pub(crate) fn load_legacy(directory: &Path) -> (Self, bool) {
         let mut layout = fs::read(directory.join("widgets.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Layout>(&bytes).ok())
             .unwrap_or_default();
-        migrate_widget_items(&mut layout.items);
+        let legacy_spacebar = migrate_widget_items(&mut layout.items);
         if !valid_layout(&layout.items) {
-            return Self::default();
+            return (Self::default(), false);
         }
         let legacy_large = fs::read(directory.join("settings.json"))
             .ok()
@@ -408,7 +467,7 @@ impl Layout {
         if legacy_large && migrate_large_widgets(&mut layout.items) {
             layout.revision += 1;
         }
-        layout
+        (layout, legacy_spacebar)
     }
 }
 
@@ -421,7 +480,7 @@ fn migrate_large_widgets(items: &mut [Item]) -> bool {
                 Kind::App
                     | Kind::Apps
                     | Kind::Start
-                    | Kind::SpacebarStart
+                    | Kind::LegacySpacebarStart
                     | Kind::Spacer
                     | Kind::Divider
             )
@@ -522,10 +581,11 @@ mod layout_tests {
                 ]}
             ]
         }, { "id": "tray", "kind": "widget-tray", "children": [{ "id": "tray-tool", "kind": "tray" }] }]);
-        let items = serde_json::from_value::<Vec<Item>>(value).unwrap();
+        let mut items = serde_json::from_value::<Vec<Item>>(value).unwrap();
+        assert!(migrate_widget_items(&mut items));
         assert!(valid_layout(&items));
         assert!(is_image_widget(&items, "image"));
-        assert!(Layout { revision: 0, items: items.clone() }.uses_spacebar_start());
+        assert!(Layout { revision: 0, items: items.clone() }.uses_start());
         let mut saved = serde_json::to_value(items).unwrap();
         assert_eq!(saved[0]["childSpacing"], 0);
         assert_eq!(saved[0]["childPadding"], 12);
@@ -727,7 +787,7 @@ pub fn close_folder(app: AppHandle, folder: State<'_, OpenFolder>) -> Result<(),
     }
     let system = app.state::<crate::system_panel::SystemPanel>();
     if system.from_folder() {
-        crate::system_panel::close_system_panel(app.clone(), system);
+        crate::system_panel::hide_system_panel(app.clone(), system);
     }
     let _ = app.emit_to("folder", "folder-closed", ());
     window(&app, "folder")?
@@ -788,7 +848,7 @@ pub fn open_folder(
     previews::close_all(&app);
     app.state::<crate::widget_popup::WidgetPopup>()
         .close(&app);
-    crate::system_panel::close_system_panel(app.clone(), app.state());
+    crate::system_panel::hide_system_panel(app.clone(), app.state());
     *folder.0.lock().map_err(|error| error.to_string())? = Some(FolderPopup {
         id: id.clone(),
         trigger,

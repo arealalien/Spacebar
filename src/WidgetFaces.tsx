@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { AudioLines, Bell, Clock3, CloudSun, Folder, Image as ImageIcon, Music2, Settings2 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AudioLines, Bell, Clock3, CloudSun, Folder, Image as ImageIcon, Music2, Settings2, Timer } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { DockAppIcon } from './AppIcon';
 import { demoApps, type DockApp } from './model';
 import { clockShowsDate, dockPopupAnchor, type ClockFormat, type WidgetItem, type WidgetKind } from './widgets';
@@ -12,6 +12,8 @@ import { isPersonalWidget, PersonalGlyph, PersonalWidget } from './PersonalWidge
 import { AudioVisualizer } from './AudioVisualizer';
 import { WeatherWidget } from './WeatherWidgets';
 import { ImageWidgetFace } from './ImageWidget';
+import { CountdownWidget } from './CountdownTimer';
+import { FlipTile } from './FlipTile';
 
 const timeFormats = {
   system: new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }),
@@ -21,49 +23,6 @@ const timeFormats = {
 const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 const compactDate = new Intl.DateTimeFormat(undefined, { month: 'numeric', day: 'numeric' });
-
-function FlipTile({ value, previous }: { value: string; previous: string }) {
-  const tile = useRef<HTMLSpanElement>(null);
-  const changed = value !== previous;
-
-  useLayoutEffect(() => {
-    const element = tile.current;
-    if (!element || value === previous || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-
-    const start = performance.now();
-    let timer = 0;
-    const clearFlip = () => {
-      delete element.dataset.flipping;
-      element.style.removeProperty('--flip-angle');
-    };
-    // Use elapsed time to keep the hinge moving in an unfocused dock WebView.
-    const draw = () => {
-      const progress = Math.min(1, (performance.now() - start) / 260);
-      if (progress === 1) {
-        clearFlip();
-        return;
-      }
-      const swing = progress * progress * (3 - 2 * progress);
-      element.dataset.flipping = swing < .5 ? 'top' : 'bottom';
-      element.style.setProperty('--flip-angle', `${-180 * swing}deg`);
-      timer = window.setTimeout(draw, 16);
-    };
-    draw();
-    return () => { window.clearTimeout(timer); clearFlip(); };
-  }, [value, previous]);
-
-  const half = (side: 'top' | 'bottom', digits: string) =>
-    <span className="flip-half" data-half={side}><span className="flip-glyph">{digits}</span></span>;
-
-  return <span className="flip-digit" ref={tile} aria-hidden="true">
-    <span className="flip-glyph">{value}</span>
-    {changed && <>
-      {half('top', value)}
-      {half('bottom', previous)}
-      <span className="flip-flap">{half('top', previous)}{half('bottom', value)}</span>
-    </>}
-  </span>;
-}
 
 function ClockFace({ kind, item, interactive = false, onError }: {
   kind: ClockKind; item?: WidgetItem; interactive?: boolean; onError?: (error: unknown) => void;
@@ -157,8 +116,9 @@ export function WidgetSpecimen({ kind, apps = demoApps, item, live = false }: { 
   if (isPersonalWidget(kind)) return <PersonalWidget kind={kind} specimen />;
   switch (kind) {
     case 'image': return <ImageWidgetFace item={item} specimen />;
+    case 'countdown-timer': return <CountdownWidget surface="dock" specimen />;
     case 'audio-visualizer': return <AudioVisualizer specimen options={item} />;
-    case 'start': case 'spacebar-start': return <span className="widget-face start-face"><WindowsMark /></span>;
+    case 'start': return <span className="widget-face start-face"><WindowsMark /></span>;
     case 'spacer': return <span className="layout-face spacer-face" aria-hidden="true" />;
     case 'divider': return <span className="layout-face divider-face" aria-hidden="true" />;
     case 'folder': return <span className="widget-face folder-face"><FolderContents item={item} apps={apps} /></span>;
@@ -178,6 +138,7 @@ function FolderContents({ item, apps }: { item?: WidgetItem; apps: DockApp[] }) 
       : isStartWidget(child.kind) ? <WindowsMark /> : isClockKind(child.kind) ? <Clock3 size="75%" /> : isSpotifyKind(child.kind) ? <Music2 size="75%" />
       : isPersonalWidget(child.kind) ? <PersonalGlyph kind={child.kind} />
       : child.kind === 'image' ? <ImageIcon size="75%" />
+      : child.kind === 'countdown-timer' ? <Timer size="75%" />
       : child.kind === 'audio-visualizer' ? <AudioLines size="75%" /> : isWeatherKind(child.kind) ? <CloudSun size="75%" /> : <SystemWidgetGlyph kind={child.kind} />}
   </span>)}</span>;
 }
@@ -196,11 +157,10 @@ export function WidgetFace({ item, apps, specimen = false, active = true, onFold
   if (isPersonalWidget(item.kind)) return <PersonalWidget kind={item.kind} specimen={specimen} onError={onError} />;
   switch (item.kind) {
     case 'image': return <ImageWidgetFace item={item} specimen={specimen} onError={onError} />;
+    case 'countdown-timer': return <CountdownWidget surface="dock" specimen={specimen} active={active} onError={onError} />;
     case 'audio-visualizer': return <AudioVisualizer specimen={specimen} active={active} options={item} />;
-    case 'start': return <button type="button" className="widget-face start-face" aria-label="Open Windows Start menu" title="Start menu"
+    case 'start': return <button type="button" className="widget-face start-face" aria-label="Open Start menu" title="Start menu"
       onClick={(event) => { if (!specimen) void invoke('toggle_start_menu', { anchor: dockPopupAnchor(event.currentTarget) }).catch(onError); }}><WindowsMark /></button>;
-    case 'spacebar-start': return <button type="button" className="widget-face start-face" aria-label="Toggle Spacebar Start" title="Spacebar Start" aria-haspopup="dialog"
-      onClick={(event) => { if (!specimen) void invoke('open_system_panel', { panel: 'spacebar-start', anchor: dockPopupAnchor(event.currentTarget) }).catch(onError); }}><WindowsMark /></button>;
     case 'folder': {
       return <button type="button" className="widget-face folder-face" aria-haspopup="dialog" title={item.name ?? 'Folder'} aria-label={`Toggle ${item.name ?? 'Folder'}`} onClick={(event) => onFolder?.(event.currentTarget)}>
         <FolderContents item={item} apps={apps} />

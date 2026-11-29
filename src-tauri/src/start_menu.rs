@@ -1,7 +1,9 @@
 use crate::{
     apps,
     desktop::PopupAnchor,
+    dock_config::DockStore,
     previews::{self, Previews},
+    settings::StartMenuKind,
     system_panel,
     system_widgets::{
         press_keys, release_windows_key_without_start, replay_windows_chord, SPACEBAR_KEY_INPUT,
@@ -10,11 +12,13 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsString,
     mem::size_of,
-    path::Path,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         Mutex, OnceLock,
     },
     thread,
@@ -22,7 +26,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, MAX_PATH, RECT, WPARAM},
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
@@ -30,6 +34,7 @@ use windows_sys::Win32::{
     },
     System::{
         LibraryLoader::GetModuleHandleW,
+        SystemInformation::GetSystemWindowsDirectoryW,
         Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         },
@@ -47,12 +52,12 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
-            IsWindowVisible, RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx, CHILDID_SELF,
-            EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE,
-            KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, OBJID_WINDOW, WH_KEYBOARD_LL,
-            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-            WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+            GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+            IsWindowVisible, RegisterClassW, SetWindowsHookExW, ShowWindowAsync,
+            UnhookWindowsHookEx, CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+            EVENT_SYSTEM_FOREGROUND, GA_ROOT, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+            OBJID_WINDOW, SW_HIDE, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
         },
     },
 };
@@ -60,21 +65,22 @@ use windows_sys::Win32::{
 const OPEN_TIMEOUT: Duration = Duration::from_millis(650);
 const CLICK_DISMISS_TIME: Duration = Duration::from_millis(210);
 const KEYBOARD_DISMISS_TIME: Duration = Duration::from_millis(300);
-const OPEN_REQUEST: u8 = 1;
-const CLOSE_REQUEST: u8 = 2;
-const OPEN_AFTER_NATIVE_REQUEST: u8 = 3;
-const CLOSE_AFTER_NATIVE_REQUEST: u8 = 4;
+const NATIVE_DISMISS_RETRY: Duration = Duration::from_millis(80);
+const MAX_REVEALED_WINDOWS: usize = 32;
 static WINDOWS_TAP: AtomicBool = AtomicBool::new(false);
 static SPACEBAR_START: AtomicBool = AtomicBool::new(false);
 static REPLACE_WINDOWS_START: AtomicBool = AtomicBool::new(false);
-static KEYBOARD_REQUEST: AtomicU8 = AtomicU8::new(0);
+static KEYBOARD_REQUEST: Mutex<Option<KeyboardRequest>> = Mutex::new(None);
 static WINDOWS_CHORD: AtomicBool = AtomicBool::new(false);
+static SHELL_CHANGED: AtomicBool = AtomicBool::new(false);
+static REVEALED_WINDOWS: Mutex<Vec<WindowIdentity>> = Mutex::new(Vec::new());
+static INPUT_TARGET: Mutex<Option<(WindowIdentity, bool)>> = Mutex::new(None);
 
 pub(crate) fn set_spacebar_start(enabled: bool, replace: bool) {
     SPACEBAR_START.store(enabled, Ordering::Release);
     REPLACE_WINDOWS_START.store(enabled && replace, Ordering::Release);
     if !enabled {
-        KEYBOARD_REQUEST.store(0, Ordering::Release);
+        take_keyboard_request();
     }
 }
 
@@ -89,8 +95,8 @@ pub(crate) enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    fn for_window(window: HWND) -> Self {
-        if window.is_null() {
+    fn for_visibility(visible: bool) -> Self {
+        if visible {
             Self::Open
         } else {
             Self::Close
@@ -98,27 +104,49 @@ impl ShortcutAction {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KeyboardRequest {
+    odd: bool,
+    wait_for_native: bool,
+}
+
+impl KeyboardRequest {
+    fn push(pending: &mut Option<Self>, wait_for_native: bool) {
+        // Every tap counts, even when the window thread is still showing the previous one.
+        let odd = !pending.is_some_and(|request| request.odd);
+        *pending = Some(Self {
+            odd,
+            wait_for_native,
+        });
+    }
+
+    fn action(self, current: ShortcutAction) -> ShortcutAction {
+        ShortcutAction::for_visibility((current == ShortcutAction::Open) ^ self.odd)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WinTap {
     Native,
-    Spacebar(ShortcutAction),
-    Captured(ShortcutAction),
+    Forwarded,
+    Captured,
 }
 
 fn windows_tap(
     enabled: bool,
     replacing: bool,
-    action: ShortcutAction,
-    can_replay: impl FnOnce() -> bool,
+    spacebar_open: bool,
+    can_replay: impl FnOnce() -> Option<bool>,
 ) -> WinTap {
     if !enabled {
         WinTap::Native
-    } else if (replacing && action == ShortcutAction::Close) || can_replay() {
-        // Spacebar owns the close gesture even if another window briefly takes focus.
-        WinTap::Captured(action)
+    } else if (replacing && spacebar_open) || can_replay().unwrap_or(replacing) {
+        // During focus changes the foreground's integrity level may be unknown.
+        // Replacement still owns bare Windows taps during that gap.
+        WinTap::Captured
     } else {
         // Keep physical Windows shortcuts in apps where input replay is blocked.
-        WinTap::Spacebar(action)
+        WinTap::Forwarded
     }
 }
 
@@ -188,12 +216,12 @@ impl WindowsKey {
             self.down |= mask;
             if held == 0 {
                 self.tap = tap;
-            } else if matches!(self.tap.take(), Some(WinTap::Captured(_))) {
+            } else if self.tap.take() == Some(WinTap::Captured) {
                 // A second key turns a pending tap into a regular Windows shortcut.
                 return WinEvent::ReplayModifier(if held == 1 { VK_LWIN } else { VK_RWIN });
             }
         }
-        if matches!(self.tap, Some(WinTap::Captured(_))) {
+        if self.tap == Some(WinTap::Captured) {
             WinEvent::Consume
         } else {
             WinEvent::Pass
@@ -206,7 +234,6 @@ thread_local! {
     static CONTROL_ESCAPE: Cell<bool> = const { Cell::new(false) };
     static MODIFIERS: Cell<Modifiers> = const { Cell::new(Modifiers(0)) };
     static HOOK_APP: RefCell<Option<AppHandle>> = const { RefCell::new(None) };
-    static INPUT_TARGET: Cell<(usize, u32, bool)> = const { Cell::new((0, 0, false)) };
     static RAW_CLOSE_TAP: Cell<Option<(usize, u16)>> = const { Cell::new(None) };
 }
 
@@ -235,34 +262,77 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
     }
 }
 
-fn can_replay_in_foreground() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowIdentity {
+    hwnd: usize,
+    pid: u32,
+}
+
+impl WindowIdentity {
+    fn read(hwnd: HWND) -> Option<Self> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        (pid != 0).then_some(Self {
+            hwnd: hwnd as usize,
+            pid,
+        })
+    }
+
+    fn handle(self) -> HWND {
+        self.hwnd as HWND
+    }
+
+    fn is_current(self) -> bool {
+        Self::read(self.handle()) == Some(self)
+    }
+}
+
+fn can_replay_in_foreground() -> Option<bool> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
-        return true;
+        return Some(true);
     }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid == std::process::id() {
-        return true;
+    let window = WindowIdentity::read(hwnd)?;
+    if window.pid == std::process::id() {
+        return Some(true);
     }
-    INPUT_TARGET.with(|target| {
-        let (window, process_id, allowed) = target.get();
-        if window == hwnd as usize && process_id == pid {
-            return allowed;
-        }
-        static OWN_LEVEL: OnceLock<Option<u32>> = OnceLock::new();
-        let own = OWN_LEVEL.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }));
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        let allowed = if process.is_null() {
-            false
-        } else {
-            let level = integrity_level(process);
-            unsafe { CloseHandle(process) };
-            matches!((level, *own), (Some(level), Some(own)) if level <= own)
-        };
-        target.set((hwnd as usize, pid, allowed));
-        allowed
-    })
+    let target = *INPUT_TARGET.try_lock().ok()?;
+    target
+        .filter(|(sampled, _)| *sampled == window)
+        .map(|(_, allowed)| allowed)
+}
+
+pub(crate) fn sample_input_target(hwnd: HWND) {
+    if !SPACEBAR_START.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(window) = WindowIdentity::read(hwnd) else {
+        return;
+    };
+    if window.pid == std::process::id() {
+        return;
+    }
+    if INPUT_TARGET
+        .lock()
+        .is_ok_and(|target| target.is_some_and(|(sampled, _)| sampled == window))
+    {
+        return;
+    }
+    // Process and token queries stay on the desktop watcher, outside the keyboard hook.
+    static OWN_LEVEL: OnceLock<Option<u32>> = OnceLock::new();
+    let own = OWN_LEVEL.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }));
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, window.pid) };
+    if process.is_null() {
+        return;
+    }
+    let level = integrity_level(process);
+    unsafe { CloseHandle(process) };
+    if let (Some(level), Some(own), Ok(mut target)) = (level, *own, INPUT_TARGET.lock()) {
+        *target = Some((window, level <= own));
+    }
 }
 
 fn wake_watcher() {
@@ -273,25 +343,15 @@ fn wake_watcher() {
     });
 }
 
-fn request_spacebar_start(action: ShortcutAction, wait_for_native: bool) {
-    let request = match (action, wait_for_native) {
-        (ShortcutAction::Open, false) => OPEN_REQUEST,
-        (ShortcutAction::Close, false) => CLOSE_REQUEST,
-        (ShortcutAction::Open, true) => OPEN_AFTER_NATIVE_REQUEST,
-        (ShortcutAction::Close, true) => CLOSE_AFTER_NATIVE_REQUEST,
-    };
-    KEYBOARD_REQUEST.store(request, Ordering::Release);
+fn request_spacebar_start(wait_for_native: bool) {
+    if let Ok(mut request) = KEYBOARD_REQUEST.lock() {
+        KeyboardRequest::push(&mut request, wait_for_native);
+    }
     wake_watcher();
 }
 
-fn take_keyboard_request() -> Option<(ShortcutAction, bool)> {
-    match KEYBOARD_REQUEST.swap(0, Ordering::AcqRel) {
-        OPEN_REQUEST => Some((ShortcutAction::Open, false)),
-        CLOSE_REQUEST => Some((ShortcutAction::Close, false)),
-        OPEN_AFTER_NATIVE_REQUEST => Some((ShortcutAction::Open, true)),
-        CLOSE_AFTER_NATIVE_REQUEST => Some((ShortcutAction::Close, true)),
-        _ => None,
-    }
+fn take_keyboard_request() -> Option<KeyboardRequest> {
+    KEYBOARD_REQUEST.lock().ok()?.take()
 }
 
 unsafe extern "system" fn receive_start_input(
@@ -331,7 +391,7 @@ unsafe extern "system" fn receive_start_input(
                 if key == held && !down {
                     tap.set(None);
                     if owns_focus && start as usize == previous_start {
-                        request_spacebar_start(ShortcutAction::Close, false);
+                        request_spacebar_start(false);
                     }
                 } else if key != held && down {
                     tap.set(None);
@@ -432,10 +492,7 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
             return CallNextHookEx(null_mut(), code, message, data);
         }
         let windows_key = matches!(key, VK_LWIN | VK_RWIN);
-        // If Windows already received the modifier, pass its repeats and eventual release.
-        if windows_key && down && GetAsyncKeyState(key as i32) < 0 {
-            return CallNextHookEx(null_mut(), code, message, data);
-        }
+        // Track the physical transitions here. Win32 updates its asynchronous key state after the hook.
         let modifiers = MODIFIERS.with(|state| {
             let mut modifiers = state.get();
             modifiers.observe(key, down);
@@ -444,11 +501,8 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
         });
         let enabled = SPACEBAR_START.load(Ordering::Acquire);
         if key == VK_ESCAPE {
-            let only_control = modifiers.only_control()
-                && WINDOWS_KEY.with(|state| state.get().down == 0)
-                && [VK_LWIN, VK_RWIN]
-                    .into_iter()
-                    .all(|win| GetAsyncKeyState(win as i32) >= 0);
+            let only_control =
+                modifiers.only_control() && WINDOWS_KEY.with(|state| state.get().down == 0);
             if let Some(toggle) = CONTROL_ESCAPE.with(|state| {
                 let mut captured = state.get();
                 let result = control_escape(&mut captured, down, enabled, only_control);
@@ -456,10 +510,7 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
                 result
             }) {
                 if toggle {
-                    request_spacebar_start(
-                        ShortcutAction::for_window(system_panel::start_window()),
-                        false,
-                    );
+                    request_spacebar_start(false);
                 }
                 return 1;
             }
@@ -475,11 +526,10 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
                 wake_watcher();
             }
             let tap = if down && windows_key && gesture.down == 0 && modifiers.none() {
-                let action = ShortcutAction::for_window(system_panel::start_window());
                 Some(windows_tap(
                     enabled,
                     replacing_windows_start(),
-                    action,
+                    !system_panel::start_window().is_null(),
                     can_replay_in_foreground,
                 ))
             } else {
@@ -497,17 +547,17 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
                     return 1;
                 }
             }
-            WinEvent::Tap(WinTap::Captured(action)) => {
+            WinEvent::Tap(WinTap::Captured) => {
                 if enabled {
-                    request_spacebar_start(action, false);
+                    request_spacebar_start(false);
                 }
                 return 1;
             }
             WinEvent::Tap(tap) => {
-                if let WinTap::Spacebar(action) = tap {
+                if tap == WinTap::Forwarded {
                     if enabled {
                         let masked = release_windows_key_without_start(key);
-                        request_spacebar_start(action, !masked);
+                        request_spacebar_start(!masked);
                         if masked {
                             return 1;
                         }
@@ -533,7 +583,7 @@ mod tests {
     #[test]
     fn recognizes_a_single_windows_key_tap_and_leaves_shortcuts_alone() {
         let mut key = WindowsKey::default();
-        let open = WinTap::Spacebar(ShortcutAction::Open);
+        let open = WinTap::Forwarded;
         assert_eq!(key.observe(VK_LWIN, true, Some(open)), WinEvent::Pass);
         assert_eq!(key.observe(VK_LWIN, true, None), WinEvent::Pass);
         assert_eq!(key.observe(VK_LWIN, false, None), WinEvent::Tap(open));
@@ -550,36 +600,159 @@ mod tests {
     }
 
     #[test]
-    fn opening_and_closing_start_consume_both_halves_even_after_focus_changes() {
+    fn rapid_start_taps_consume_repeats_and_matching_releases() {
         let mut key = WindowsKey::default();
-        for win in [VK_LWIN, VK_RWIN] {
-            for action in [ShortcutAction::Open, ShortcutAction::Close] {
-                let tap = WinTap::Captured(action);
-                assert_eq!(key.observe(win, true, Some(tap)), WinEvent::Consume);
-                assert_eq!(key.observe(win, true, None), WinEvent::Consume);
-                assert_eq!(key.observe(win, false, None), WinEvent::Tap(tap));
-            }
+        for win in [VK_LWIN, VK_RWIN, VK_LWIN, VK_RWIN] {
+            assert_eq!(
+                key.observe(win, true, Some(WinTap::Captured)),
+                WinEvent::Consume
+            );
+            assert_eq!(key.observe(win, true, None), WinEvent::Consume);
+            assert_eq!(
+                key.observe(win, false, None),
+                WinEvent::Tap(WinTap::Captured)
+            );
         }
+    }
+
+    #[test]
+    fn queued_taps_toggle_the_menu_seen_by_the_window_thread() {
+        let now = Instant::now();
+        let mut state = Tracking::default();
+        let mut pending = None;
+        KeyboardRequest::push(&mut pending, false);
+        KeyboardRequest::push(&mut pending, false);
+        assert_eq!(
+            state.handle_request(pending.unwrap(), now, false),
+            Some(ShortcutAction::Close)
+        );
+        assert_eq!(
+            state.handle_request(pending.unwrap(), now, true),
+            Some(ShortcutAction::Open)
+        );
+        KeyboardRequest::push(&mut pending, false);
+        assert_eq!(
+            state.handle_request(pending.unwrap(), now, false),
+            Some(ShortcutAction::Open)
+        );
+    }
+
+    #[test]
+    fn a_second_tap_can_cancel_an_open_waiting_on_windows() {
+        let now = Instant::now();
+        let mut state = Tracking::default();
+        let mut pending = None;
+        KeyboardRequest::push(&mut pending, true);
+        assert_eq!(
+            state.handle_request(pending.take().unwrap(), now, false),
+            None
+        );
+        assert_eq!(state.native_action(now, false), ShortcutAction::Open);
+        KeyboardRequest::push(&mut pending, false);
+        assert_eq!(
+            state.handle_request(pending.take().unwrap(), now, false),
+            Some(ShortcutAction::Close)
+        );
+        assert_eq!(state.native_action(now, false), ShortcutAction::Close);
+    }
+
+    #[test]
+    fn a_button_press_during_shell_recovery_updates_the_pending_action() {
+        let now = Instant::now();
+        let mut state = Tracking {
+            dismissing: Some(Dismissal {
+                action: ShortcutAction::Close,
+                at: now,
+            }),
+            ..Default::default()
+        };
+        state.note_intent(ShortcutAction::Open, false, now);
+        assert_eq!(state.native_action(now, false), ShortcutAction::Open);
+        assert!(state.expects_search_host(now, true, false));
+        assert_eq!(
+            state.finish_dismissal(now, true),
+            Some(ShortcutAction::Open)
+        );
+        assert!(state.recent_native_dismissal(now));
+        assert_eq!(state.native_action(now, true), ShortcutAction::Open);
+        assert!(!state.expects_search_host(now + OPEN_TIMEOUT, true, false));
+    }
+
+    #[test]
+    fn a_key_already_held_when_the_hook_starts_can_release_without_toggling_spacebar() {
+        let mut key = WindowsKey::default();
+        for _ in 0..2 {
+            assert_eq!(key.observe(VK_LWIN, true, None), WinEvent::Pass);
+        }
+        assert_eq!(key.observe(VK_LWIN, false, None), WinEvent::Pass);
+        assert_eq!(
+            key.observe(VK_LWIN, true, Some(WinTap::Captured)),
+            WinEvent::Consume
+        );
+        assert_eq!(
+            key.observe(VK_LWIN, false, None),
+            WinEvent::Tap(WinTap::Captured)
+        );
     }
 
     #[test]
     fn replacement_owns_the_close_even_when_replaying_input_is_unavailable() {
         let mut key = WindowsKey::default();
-        let tap = windows_tap(true, true, ShortcutAction::Close, || false);
-        assert_eq!(tap, WinTap::Captured(ShortcutAction::Close));
+        let tap = windows_tap(true, true, true, || Some(false));
+        assert_eq!(tap, WinTap::Captured);
         assert_eq!(key.observe(VK_LWIN, true, Some(tap)), WinEvent::Consume);
         assert_eq!(key.observe(VK_LWIN, false, None), WinEvent::Tap(tap));
         assert_eq!(
-            windows_tap(true, false, ShortcutAction::Close, || false),
-            WinTap::Spacebar(ShortcutAction::Close)
+            windows_tap(true, false, true, || Some(false)),
+            WinTap::Forwarded
         );
+    }
+
+    #[test]
+    fn replacement_captures_taps_during_unresolved_foreground_changes() {
+        assert_eq!(windows_tap(true, true, false, || None), WinTap::Captured);
+        assert_eq!(
+            windows_tap(true, true, false, || Some(false)),
+            WinTap::Forwarded
+        );
+        assert_eq!(windows_tap(true, false, false, || None), WinTap::Forwarded);
+        assert_eq!(windows_tap(false, false, false, || None), WinTap::Native);
+    }
+
+    #[test]
+    fn targeted_dismissal_requires_a_visible_start_window() {
+        let mut panel = NativePanel {
+            window: WindowIdentity { hwnd: 1, pid: 1 },
+            host: Host::Start,
+            visible: true,
+        };
+        assert!(panel.should_hide(true, false, false));
+        assert!(panel.should_hide(true, true, true));
+        assert!(!panel.should_hide(true, true, false));
+        assert!(!panel.should_hide(false, false, true));
+        panel.visible = false;
+        assert!(!panel.should_hide(true, false, true));
+        panel.visible = true;
+        panel.host = Host::Search;
+        assert!(!panel.should_hide(true, false, true));
+    }
+
+    #[test]
+    fn identifies_start_only_in_the_windows_system_apps_directory() {
+        let system_image = system_apps_directory()
+            .unwrap()
+            .join("Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy")
+            .join("StartMenuExperienceHost.exe");
+        assert_eq!(Host::from_image(&system_image), Host::Start);
+        let other_image = Path::new(r"C:\Users\Example\StartMenuExperienceHost.exe");
+        assert_eq!(Host::from_image(other_image), Host::Other);
     }
 
     #[test]
     fn a_chord_restores_the_deferred_windows_modifier_and_cancels_the_close() {
         let mut key = WindowsKey::default();
         assert_eq!(
-            key.observe(VK_RWIN, true, Some(WinTap::Captured(ShortcutAction::Close))),
+            key.observe(VK_RWIN, true, Some(WinTap::Captured)),
             WinEvent::Consume
         );
         assert_eq!(
@@ -602,9 +775,12 @@ mod tests {
             shortcut: Some(RecentShortcut::new(ShortcutAction::Close, false, now)),
             ..Default::default()
         };
-        assert_eq!(state.finish_dismissal(), Some(ShortcutAction::Close));
+        assert_eq!(
+            state.finish_dismissal(now, false),
+            Some(ShortcutAction::Close)
+        );
         assert!(state.shortcut.is_none());
-        assert_eq!(state.finish_dismissal(), None);
+        assert_eq!(state.finish_dismissal(now, false), None);
     }
 
     #[test]
@@ -688,13 +864,30 @@ unsafe extern "system" fn start_window_changed(
             }
         });
     }
-    let reveals_foreground = object == OBJID_WINDOW
+    let replacing = replacing_windows_start();
+    let reveals_window = object == OBJID_WINDOW
         && child == CHILDID_SELF as i32
         && !hwnd.is_null()
-        && hwnd == GetForegroundWindow();
-    if (activates || reveals_foreground)
-        && (replacing_windows_start() || !system_panel::start_window().is_null())
-    {
+        && if replacing {
+            GetAncestor(hwnd, GA_ROOT) == hwnd
+        } else {
+            hwnd == GetForegroundWindow()
+        };
+    if (activates || reveals_window) && (replacing || !system_panel::start_window().is_null()) {
+        // The Start window can already be visible while the desktop or an app still owns focus.
+        if replacing && reveals_window {
+            if let (Some(window), Ok(mut windows)) =
+                (WindowIdentity::read(hwnd), REVEALED_WINDOWS.lock())
+            {
+                if !windows.contains(&window) {
+                    if windows.len() == MAX_REVEALED_WINDOWS {
+                        windows.remove(0);
+                    }
+                    windows.push(window);
+                }
+            }
+        }
+        SHELL_CHANGED.store(true, Ordering::Release);
         wake_watcher();
     }
 }
@@ -714,6 +907,13 @@ pub fn watch_keyboard(app: AppHandle) {
             modifiers.observe(key, GetAsyncKeyState(key as i32) < 0);
         }
         MODIFIERS.with(|state| state.set(modifiers));
+        let mut key = WindowsKey::default();
+        for win in [VK_LWIN, VK_RWIN] {
+            if GetAsyncKeyState(win as i32) < 0 {
+                key.observe(win, true, None);
+            }
+        }
+        WINDOWS_KEY.with(|state| state.set(key));
         let module = GetModuleHandleW(null());
         let input = register_start_input(module);
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(observe_windows_key), module, 0);
@@ -758,16 +958,115 @@ pub fn watch_keyboard(app: AppHandle) {
     });
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn system_apps_directory() -> Option<&'static Path> {
+    static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            let mut directory = [0; MAX_PATH as usize];
+            let length = unsafe {
+                GetSystemWindowsDirectoryW(directory.as_mut_ptr(), directory.len() as u32)
+            } as usize;
+            (length != 0 && length < directory.len()).then(|| {
+                PathBuf::from(OsString::from_wide(&directory[..length])).join("SystemApps")
+            })
+        })
+        .as_deref()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Host {
     Start,
     Search,
     Other,
 }
 
+impl Host {
+    fn read(window: WindowIdentity) -> Option<Self> {
+        Some(Self::from_image(&apps::process_path(window.pid)?))
+    }
+
+    fn from_image(image: &Path) -> Self {
+        let name = image.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.eq_ignore_ascii_case("SearchHost.exe")) {
+            return Self::Search;
+        }
+        if name.is_some_and(|name| name.eq_ignore_ascii_case("StartMenuExperienceHost.exe")) {
+            let package_parent = image.parent().and_then(Path::parent);
+            if package_parent
+                .zip(system_apps_directory())
+                .is_some_and(|(parent, system)| {
+                    parent
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&system.to_string_lossy())
+                })
+            {
+                return Self::Start;
+            }
+        }
+        Self::Other
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Panel {
     pub bounds: RECT,
+}
+
+impl Panel {
+    fn visible(hwnd: HWND) -> Option<Self> {
+        let mut cloaked = 0u32;
+        let mut bounds = RECT::default();
+        let visible = unsafe {
+            IsWindowVisible(hwnd) != 0
+                && DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED as u32,
+                    (&mut cloaked as *mut u32).cast(),
+                    size_of::<u32>() as u32,
+                ) >= 0
+                && cloaked == 0
+                && GetWindowRect(hwnd, &mut bounds) != 0
+        };
+        (visible && bounds.right > bounds.left && bounds.bottom > bounds.top)
+            .then_some(Self { bounds })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NativePanel {
+    window: WindowIdentity,
+    host: Host,
+    visible: bool,
+}
+
+impl NativePanel {
+    fn should_hide(self, replacing: bool, focused: bool, retrying: bool) -> bool {
+        replacing && self.host == Host::Start && self.visible && (!focused || retrying)
+    }
+
+    fn dismiss(self, replacing: bool, retrying: bool) -> bool {
+        if !self.window.is_current() {
+            return false;
+        }
+        let hwnd = self.window.handle();
+        let focused = unsafe { GetForegroundWindow() } == hwnd;
+        // Escape would go to whatever has focus. Target the verified Start window directly.
+        if self.should_hide(replacing, focused, retrying)
+            && unsafe { GetAncestor(hwnd, GA_ROOT) == hwnd && ShowWindowAsync(hwnd, SW_HIDE) != 0 }
+        {
+            return true;
+        }
+        if focused
+            && [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .all(|&key| unsafe { GetAsyncKeyState(key as i32) >= 0 })
+            && unsafe { GetForegroundWindow() } == hwnd
+        {
+            let _ = press_keys(&[VK_ESCAPE]);
+            return true;
+        }
+        false
+    }
 }
 
 struct RecentShortcut {
@@ -798,7 +1097,8 @@ struct Dismissal {
 
 #[derive(Default)]
 struct Tracking {
-    host: Option<(usize, u32, Host)>,
+    host: Option<(WindowIdentity, Host)>,
+    revealed_start: Option<(WindowIdentity, Instant)>,
     requested_at: Option<Instant>,
     seen_at: Option<Instant>,
     last_panel: Option<Panel>,
@@ -806,23 +1106,59 @@ struct Tracking {
     shortcut: Option<RecentShortcut>,
     search_shortcut_until: Option<Instant>,
     spacebar_focus_lost_at: Option<Instant>,
+    native_dismissed_at: Option<Instant>,
     cancel_on_open: bool,
 }
 
 impl Tracking {
-    fn finish_dismissal(&mut self) -> Option<ShortcutAction> {
+    fn note_intent(&mut self, action: ShortcutAction, waiting: bool, now: Instant) {
+        self.spacebar_focus_lost_at = None;
+        self.search_shortcut_until = None;
+        self.shortcut = Some(RecentShortcut::new(action, waiting, now));
+        if let Some(dismissal) = &mut self.dismissing {
+            dismissal.action = action;
+        }
+    }
+
+    fn handle_request(
+        &mut self,
+        request: KeyboardRequest,
+        now: Instant,
+        spacebar_open: bool,
+    ) -> Option<ShortcutAction> {
+        let pending = self
+            .dismissing
+            .as_ref()
+            .map(|dismissal| dismissal.action)
+            .or_else(|| {
+                self.shortcut
+                    .as_ref()
+                    .filter(|shortcut| shortcut.waiting && shortcut.until > now)
+                    .map(|shortcut| shortcut.action)
+            });
+        let action =
+            request.action(pending.unwrap_or(ShortcutAction::for_visibility(spacebar_open)));
+        self.note_intent(action, request.wait_for_native, now);
+        (self.dismissing.is_none() && !request.wait_for_native).then_some(action)
+    }
+
+    fn finish_dismissal(&mut self, now: Instant, replacing: bool) -> Option<ShortcutAction> {
         let dismissal = self.dismissing.take()?;
         self.requested_at = None;
         self.seen_at = None;
         self.last_panel = None;
         self.cancel_on_open = false;
-        self.shortcut = None;
+        // A second shell notification can arrive as the native menu finishes closing.
+        self.shortcut = replacing.then(|| RecentShortcut::new(dismissal.action, false, now));
         self.spacebar_focus_lost_at = None;
+        self.native_dismissed_at = Some(now);
         Some(dismissal.action)
     }
 
     fn native_action(&self, now: Instant, spacebar_open: bool) -> ShortcutAction {
-        if let Some(shortcut) = &self.shortcut {
+        if let Some(dismissal) = &self.dismissing {
+            dismissal.action
+        } else if let Some(shortcut) = &self.shortcut {
             shortcut.action
         } else if self.closing_spacebar(now, spacebar_open) {
             ShortcutAction::Close
@@ -846,7 +1182,65 @@ impl Tracking {
         self.shortcut
             .as_ref()
             .is_some_and(|shortcut| shortcut.waiting)
-            || (replacing && self.closing_spacebar(now, spacebar_open))
+            || self.dismissing.is_some()
+            || (replacing
+                && (self.recent_native_dismissal(now) || self.closing_spacebar(now, spacebar_open)))
+    }
+
+    fn recent_native_dismissal(&self, now: Instant) -> bool {
+        self.native_dismissed_at
+            .is_some_and(|at| now.duration_since(at) < CLICK_DISMISS_TIME)
+    }
+
+    fn native_panel(
+        &mut self,
+        now: Instant,
+        replacing: bool,
+        spacebar_open: bool,
+        revealed: Vec<WindowIdentity>,
+    ) -> Option<NativePanel> {
+        let visible = self.panel(now).is_some();
+        let foreground = self.host.and_then(|(window, host)| {
+            (host == Host::Start
+                || (host == Host::Search
+                    && self.expects_search_host(now, replacing, spacebar_open)))
+            .then_some(NativePanel {
+                window,
+                host,
+                visible,
+            })
+        });
+        if !replacing {
+            self.revealed_start = None;
+            return foreground;
+        }
+        if let Some(start) = foreground.filter(|panel| panel.host == Host::Start && panel.visible) {
+            self.revealed_start = Some((start.window, now));
+            return Some(start);
+        }
+        // A shell event can arrive before DWM finishes showing the window.
+        if let Some(window) = revealed
+            .into_iter()
+            .rev()
+            .find(|window| window.is_current() && Host::read(*window) == Some(Host::Start))
+        {
+            self.revealed_start = Some((window, now + OPEN_TIMEOUT));
+        }
+        if let Some((window, ready_by)) = self.revealed_start {
+            let current = window.is_current();
+            if current && Panel::visible(window.handle()).is_some() {
+                self.revealed_start = Some((window, now));
+                return Some(NativePanel {
+                    window,
+                    host: Host::Start,
+                    visible: true,
+                });
+            }
+            if !current || now >= ready_by {
+                self.revealed_start = None;
+            }
+        }
+        foreground
     }
 
     fn panel(&mut self, now: Instant) -> Option<Panel> {
@@ -857,26 +1251,18 @@ impl Tracking {
                 .seen_at
                 .is_some_and(|at| now.duration_since(at) < CLICK_DISMISS_TIME);
         let hwnd = unsafe { GetForegroundWindow() };
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        let host = if let Some((_, _, host)) = self
-            .host
-            .filter(|&(window, process, _)| window == hwnd as usize && process == pid)
-        {
-            host
-        } else {
-            let name = apps::process_path(pid)
-                .as_deref()
-                .and_then(Path::file_name)
-                .map(|name| name.to_string_lossy().to_ascii_lowercase());
-            let host = match name.as_deref() {
-                Some("startmenuexperiencehost.exe") => Host::Start,
-                Some("searchhost.exe") => Host::Search,
-                _ => Host::Other,
-            };
-            self.host = Some((hwnd as usize, pid, host));
-            host
+        let Some(window) = WindowIdentity::read(hwnd) else {
+            self.host = None;
+            return None;
         };
+        let host = self
+            .host
+            .filter(|(cached, _)| *cached == window)
+            .map(|(_, host)| host)
+            .or_else(|| Host::read(window));
+        // A shell process can temporarily be unavailable before its window is ready.
+        self.host = host.map(|host| (window, host));
+        let host = host?;
         if host == Host::Other
             || (host == Host::Search
                 && !owned
@@ -889,25 +1275,9 @@ impl Tracking {
             return None;
         }
 
-        let mut cloaked = 0u32;
-        let mut bounds = RECT::default();
-        let visible = unsafe {
-            IsWindowVisible(hwnd) != 0
-                && DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAKED as u32,
-                    (&mut cloaked as *mut u32).cast(),
-                    4,
-                ) >= 0
-                && cloaked == 0
-                && GetWindowRect(hwnd, &mut bounds) != 0
-        };
-        if !visible || bounds.right <= bounds.left || bounds.bottom <= bounds.top {
-            return None;
-        }
+        let panel = Panel::visible(hwnd)?;
         self.requested_at = None;
         self.seen_at = Some(now);
-        let panel = Panel { bounds };
         self.last_panel = Some(panel);
         Some(panel)
     }
@@ -917,6 +1287,33 @@ impl Tracking {
 pub struct StartMenu(Mutex<Tracking>);
 
 impl StartMenu {
+    pub(crate) fn note_spacebar_toggle(&self, visible: bool) {
+        if replacing_windows_start() {
+            if let Ok(mut state) = self.0.lock() {
+                state.note_intent(
+                    ShortcutAction::for_visibility(visible),
+                    false,
+                    Instant::now(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn native_start_transition(&self) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            state.dismissing.is_some() || state.recent_native_dismissal(Instant::now())
+        })
+    }
+
+    pub(crate) fn dismissing_native_focus(&self, foreground: HWND) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            state.dismissing.is_some()
+                && state.host.is_some_and(|(window, host)| {
+                    window.handle() == foreground && matches!(host, Host::Start | Host::Search)
+                })
+        })
+    }
+
     pub(crate) fn note_spacebar_focus_loss(&self) {
         if replacing_windows_start() {
             if let Ok(mut state) = self.0.lock() {
@@ -925,10 +1322,17 @@ impl StartMenu {
         }
     }
 
+    pub(crate) fn input_pending(&self) -> bool {
+        SHELL_CHANGED.load(Ordering::Acquire)
+            || WINDOWS_CHORD.load(Ordering::Acquire)
+            || KEYBOARD_REQUEST
+                .lock()
+                .is_ok_and(|request| request.is_some())
+    }
+
     pub fn tracking(&self) -> bool {
         WINDOWS_TAP.load(Ordering::Acquire)
-            || KEYBOARD_REQUEST.load(Ordering::Acquire) != 0
-            || WINDOWS_CHORD.load(Ordering::Acquire)
+            || self.input_pending()
             || self.0.lock().is_ok_and(|state| {
                 state
                     .requested_at
@@ -938,13 +1342,18 @@ impl StartMenu {
                         .is_some_and(|at| at.elapsed() < CLICK_DISMISS_TIME)
                     || state.dismissing.is_some()
                     || state.shortcut.is_some()
+                    || state.revealed_start.is_some()
             })
     }
 
     pub fn panel(&self) -> Option<Panel> {
+        let tapped = WINDOWS_TAP.swap(false, Ordering::AcqRel);
+        if replacing_windows_start() {
+            return None;
+        }
         let mut state = self.0.lock().ok()?;
         let now = Instant::now();
-        if WINDOWS_TAP.swap(false, Ordering::AcqRel) {
+        if tapped {
             state.requested_at = Some(now);
         }
         let panel = state.panel(now);
@@ -963,6 +1372,14 @@ impl StartMenu {
     }
 
     pub(crate) fn next_spacebar_action(&self) -> Option<ShortcutAction> {
+        let revealed = if SHELL_CHANGED.swap(false, Ordering::AcqRel) {
+            REVEALED_WINDOWS
+                .lock()
+                .map(|mut windows| std::mem::take(&mut *windows))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut state = self.0.lock().ok()?;
         let requested = take_keyboard_request();
         let chord = WINDOWS_CHORD.swap(false, Ordering::AcqRel);
@@ -971,74 +1388,77 @@ impl StartMenu {
             state.dismissing = None;
             state.spacebar_focus_lost_at = None;
             state.search_shortcut_until = None;
+            state.native_dismissed_at = None;
+            state.revealed_start = None;
             return None;
         }
         let now = Instant::now();
         if chord {
             state.search_shortcut_until = Some(now + OPEN_TIMEOUT);
+            state.shortcut = None;
+            state.dismissing = None;
         }
-        if let Some((action, waiting)) = requested {
-            state.spacebar_focus_lost_at = None;
-            state.search_shortcut_until = None;
-            state.shortcut = Some(RecentShortcut::new(action, waiting, now));
-            if let Some(dismissal) = &mut state.dismissing {
-                dismissal.action = action;
-            } else if !waiting {
-                return Some(action);
-            }
-        }
+        let spacebar_open = !system_panel::start_window().is_null();
+        let immediate =
+            requested.and_then(|request| state.handle_request(request, now, spacebar_open));
         let replacing = replacing_windows_start();
         if !replacing && state.shortcut.is_none() && state.dismissing.is_none() {
             state.spacebar_focus_lost_at = None;
             state.search_shortcut_until = None;
+            state.revealed_start = None;
             return None;
         }
-        let visible = state.panel(now).is_some();
-        let spacebar_open = !system_panel::start_window().is_null();
-        let native_start = state.host.and_then(|(hwnd, _, host)| {
-            (host == Host::Start
-                || (host == Host::Search
-                    && state.expects_search_host(now, replacing, spacebar_open)))
-            .then_some(hwnd)
-        });
-        if let Some(dismissal) = &state.dismissing {
-            if native_start.is_none() || !visible {
-                return state.finish_dismissal();
+        let native_start = state.native_panel(now, replacing, spacebar_open, revealed);
+        let visible = native_start.is_some_and(|panel| panel.visible);
+        if let Some(action) = immediate {
+            if native_start.is_none() {
+                return Some(action);
             }
-            if now.duration_since(dismissal.at) < OPEN_TIMEOUT {
+            state.shortcut = Some(RecentShortcut::new(action, true, now));
+        }
+        if let Some(dismissal) = &state.dismissing {
+            if native_start.is_none() {
+                return state.finish_dismissal(now, replacing);
+            }
+            if now.duration_since(dismissal.at) < NATIVE_DISMISS_RETRY {
                 return None;
             }
-            state.dismissing = None;
+            if !visible {
+                return state.finish_dismissal(now, replacing);
+            }
         }
         if state
             .shortcut
             .as_ref()
             .is_some_and(|shortcut| shortcut.until <= now)
         {
-            let expired = state.shortcut.take()?;
-            if expired.waiting && (native_start.is_none() || !visible) {
-                return Some(expired.action);
+            let expired = state.shortcut.as_ref()?;
+            if expired.waiting {
+                if native_start.is_none() || !visible {
+                    let action = expired.action;
+                    state.shortcut = replacing.then(|| RecentShortcut::new(action, false, now));
+                    return Some(action);
+                }
+            } else {
+                state.shortcut = None;
             }
         }
-        let hwnd = native_start?;
+        let panel = native_start?;
         if !replacing && state.shortcut.is_none() {
             return None;
         }
         let action = state.native_action(now, spacebar_open);
         if !visible {
-            // The host can gain focus before Windows has displayed its window.
+            // The confirmed Start host can receive Escape before the native animation starts.
             state.requested_at.get_or_insert(now);
             if state.shortcut.is_none() && action == ShortcutAction::Close {
                 state.shortcut = Some(RecentShortcut::new(action, false, now));
             }
-            return None;
+            if panel.host != Host::Start {
+                return None;
+            }
         }
-        if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-            .iter()
-            .all(|&key| unsafe { GetAsyncKeyState(key as i32) >= 0 })
-            && unsafe { GetForegroundWindow() } as usize == hwnd
-            && press_keys(&[VK_ESCAPE]).is_ok()
-        {
+        if panel.dismiss(replacing, state.dismissing.is_some()) {
             state.dismissing = Some(Dismissal { action, at: now });
         }
         None
@@ -1052,7 +1472,7 @@ pub fn toggle_start_menu(
     start: State<'_, StartMenu>,
     anchor: Option<PopupAnchor>,
 ) -> Result<(), String> {
-    if replacing_windows_start() {
+    if app.state::<DockStore>().current().start_menu_kind() == StartMenuKind::Spacebar {
         return match anchor {
             Some(anchor) => system_panel::open_system_panel(
                 app.clone(),
@@ -1074,6 +1494,7 @@ pub fn toggle_start_menu(
     state.dismissing = None;
     state.search_shortcut_until = None;
     state.spacebar_focus_lost_at = None;
+    state.native_dismissed_at = None;
     if state.panel(now).is_some() {
         state.cancel_on_open = false;
         crate::system_widgets::press_keys(&[VK_ESCAPE])?;

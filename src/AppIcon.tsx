@@ -4,8 +4,9 @@ import type { AppNotification, DockApp, Settings } from './model';
 
 const demoIcons = { files: Folder, browser: Compass, terminal: Terminal, editor: CodeXml, music: Music2 };
 
-export function AppIcon({ app }: { app: Pick<DockApp, 'id' | 'icon'> }) {
+export function AppIcon({ app, loading = false }: { app: Pick<DockApp, 'id' | 'icon'>; loading?: boolean }) {
   if (app.icon) return <img className="app-icon" src={app.icon} alt="" draggable={false} />;
+  if (loading) return <span className="app-icon-skeleton" aria-hidden="true" />;
   const Icon = demoIcons[app.id as keyof typeof demoIcons];
   return Icon
     ? <span className={`sample-icon ${app.id}`}><Icon size="61%" strokeWidth={1.9} /></span>

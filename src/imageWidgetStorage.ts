@@ -31,6 +31,10 @@ function browserImages<T>(mode: IDBTransactionMode, operation: (store: IDBObject
   });
 }
 
+export function discardBrowserImage(id: string) {
+  return browserImages('readwrite', (store) => store.delete(id));
+}
+
 export async function readImageWidget(id: string, original: boolean) {
   if (desktop) {
     const bytes = await invoke<ArrayBuffer | number[]>('read_widget_image', { id, original });

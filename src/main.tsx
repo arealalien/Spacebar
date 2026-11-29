@@ -4,7 +4,7 @@ import './style.css';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { AppWindow, Check, ChevronRight, CircleAlert, LayoutGrid, Maximize2, Minus, Monitor, Moon, Mouse, Newspaper, Palette, PanelBottom, RotateCcw, Save, Shapes, Sun, SunMoon, X, Zap } from 'lucide-react';
+import { AppWindow, Check, ChevronRight, CircleAlert, LayoutGrid, Maximize2, Minus, Monitor, Moon, Mouse, Newspaper, Palette, PanelBottom, PanelTop, RotateCcw, Save, Shapes, Sun, SunMoon, X, Zap } from 'lucide-react';
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import spacebarIcon from '../icon-new.svg';
@@ -33,10 +33,11 @@ import { accents, appAppearanceAmountRange, appIconBackgrounds, appIconClickEffe
 const sections = {
   dock: { label: 'Dock layout', icon: PanelBottom, description: 'Position the dock and choose what it shows.' },
   appearance: { label: 'Dock appearance', icon: Palette, description: 'Style the dock and choose when it’s visible.' },
+  start: { label: 'Start menu', icon: PanelTop, description: 'Choose which menu the Start widget opens and how it appears.' },
   icons: { label: 'App icons', icon: Shapes, description: 'Style app icons and set click effects.' },
   motion: { label: 'Motion', icon: Zap, description: 'Adjust how app icons respond as you move across the dock.' },
   app: { label: 'App appearance', icon: SunMoon, description: 'Choose a theme, blur, and tint for Settings.' },
-  saved: { label: 'Saved docks', icon: Save, description: 'Switch between your saved dock configurations.' },
+  saved: { label: 'Saved docks', icon: Save, description: 'Save, share, and switch between dock layouts.' },
 };
 type Section = keyof typeof sections;
 const WhatsNewPage = lazy(() => import('./WhatsNewPage'));
@@ -441,16 +442,22 @@ function SettingsApp() {
           <div className="page-heading"><h1 id="release-title">{releaseTitle}</h1></div>
           <Suspense fallback={<p role="status">Loading release notes…</p>}><WhatsNewPage release={release} /></Suspense>
         </main> : <main ref={settingsPage} className="settings-page" id="settings" aria-busy={!pageLoaded}>
-        <div className="page-heading"><div><h1>{section.label}</h1><p>{section.description}</p></div>
-          {tab !== 'saved' && <button className="reset-button" disabled={!pageLoaded} onClick={() => {
+        {tab === 'saved' ? <SavedDocksPage title={section.label} description={section.description} ready={loaded && widgetsReady} busy={savingDock} onEdit={editDock} />
+          : <div className="page-heading"><div><h1>{section.label}</h1><p>{section.description}</p></div>
+          <button className="reset-button" disabled={!pageLoaded} onClick={() => {
             if (appAppearancePage) applyAppAppearance(defaultAppAppearance);
+            else if (tab === 'start') apply({
+              ...draft.current,
+              startMenuKind: defaults.startMenuKind,
+              startMenuLayout: defaults.startMenuLayout,
+              replaceWindowsStart: defaults.replaceWindowsStart,
+            });
             else apply(defaults);
             setResetCount((count) => count + 1);
-          }}><RotateCcw size={15} />{appAppearancePage ? 'Reset appearance' : 'Reset defaults'}</button>}
-        </div>
-        {tab === 'saved' && <SavedDocksPage ready={loaded && widgetsReady} busy={savingDock} onEdit={editDock} />}
+          }}><RotateCcw size={15} />{appAppearancePage ? 'Reset appearance' : 'Reset defaults'}</button>
+        </div>}
         {appAppearancePage && appearanceLoaded && <AppAppearanceSettings key={resetCount} appearance={appearance} onChange={applyAppAppearance} />}
-        {!appAppearancePage && <section className="preview-section" aria-label="Dock preview">
+        {!appAppearancePage && tab !== 'start' && <section className="preview-section" aria-label="Dock preview">
           <div className="preview-bar"><span className="preview-title"><span />Dock preview</span>
             <span className="preview-hint"><Mouse size={13} />
               {tab === 'icons' ? 'Click an app icon to try its effect' : settings.autoHide ? `Hover the ${settings.edge} edge` : 'Hover to try it'}</span>
@@ -462,6 +469,21 @@ function SettingsApp() {
           </div>
         </section>}
         {loaded && tab !== 'saved' && !appAppearancePage && <div className="settings-groups" key={tab}>
+          {tab === 'start' && <section className="setting-group" aria-labelledby="start-menu-settings">
+            <h2 id="start-menu-settings">Menu behavior</h2>
+            <div className="settings-list">
+              <SegmentedSetting label="Menu type" detail="Select the menu used by the Start widget"
+                options={[['native', 'Windows'], ['spacebar', 'Spacebar']]} value={settings.startMenuKind}
+                onChange={(value) => update('startMenuKind', value)} />
+              <SegmentedSetting label="Spacebar layout" detail="Choose how Spacebar Start opens"
+                options={[['compact', 'Default'], ['full-screen', 'Full screen']]} value={settings.startMenuLayout}
+                disabled={settings.startMenuKind !== 'spacebar'} onChange={(value) => update('startMenuLayout', value)} />
+              {settings.startMenuKind === 'spacebar' && <Toggle label="Replace Windows Start menu"
+                detail="Also use Spacebar Start for Windows Start buttons"
+                checked={settings.replaceWindowsStart} disabled={!allWidgets(items).some((item) => item.kind === 'start')}
+                onChange={(value) => update('replaceWindowsStart', value)} />}
+            </div>
+          </section>}
           {tab === 'dock' && <>
             <section className="setting-group dock-placement-settings" aria-labelledby="placement"><h2 id="placement">Placement</h2><div className="settings-list">
               <Row label="Screen edge" detail="Choose where the dock sits">
@@ -558,9 +580,6 @@ function SettingsApp() {
             </div></section>
             <section className="setting-group" aria-labelledby="visibility"><h2 id="visibility">Dock visibility</h2><div className="settings-list">
               <Toggle label="Replace Windows taskbar" detail="Show Spacebar while it’s running" checked={settings.replaceTaskbar} onChange={(value) => update('replaceTaskbar', value)} />
-              {allWidgets(items).some((item) => item.kind === 'spacebar-start') &&
-                <Toggle label="Replace Windows Start menu" detail="Also use Spacebar Start for Windows Start buttons"
-                  checked={settings.replaceWindowsStart} onChange={(value) => update('replaceWindowsStart', value)} />}
               <Toggle label="Hide settings icon" detail="Open Settings from the dock menu" checked={settings.hideSettingsIcon} onChange={(value) => update('hideSettingsIcon', value)} />
               <Toggle label="Hide in fullscreen" detail="Hide the dock while an app fills the dock’s display"
                 checked={settings.hideInFullscreen} onChange={(value) => update('hideInFullscreen', value)} />

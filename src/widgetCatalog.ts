@@ -3,8 +3,7 @@ export const widgetCatalog = {
   folder: { name: 'Folder', detail: 'Group apps and widgets', width: 0 },
   'widget-group': { name: 'Widget group', detail: 'Keep widgets together on the dock with adjustable spacing and padding', width: 128 },
   'widget-tray': { name: 'Widget tray', detail: 'Fit more widgets into a compact strip on the dock', width: 105 },
-  start: { name: 'Windows Start', detail: 'Open the native Windows Start menu', width: 0 },
-  'spacebar-start': { name: 'Spacebar Start', detail: 'Search apps and access power options in a dock menu', width: 0 },
+  start: { name: 'Start menu', detail: 'Open the Start menu selected in Settings', width: 0 },
   spacer: { name: 'Spacer', detail: 'Add an adjustable gap between widgets', width: 74 },
   divider: { name: 'Divider', detail: 'Separate dock sections with a line', width: 74 },
   clock: { name: 'Clock', detail: 'Local time and date', width: 116 },
@@ -13,6 +12,7 @@ export const widgetCatalog = {
   'clock-twilight': { name: 'Twilight clock', detail: 'Analog time with a warm second hand', width: 0 },
   'clock-flip': { name: 'Flip clock', detail: 'Split-flap hours and minutes', width: 112 },
   'day-progress': { name: 'Day progress', detail: 'A dot for each hour of the day', width: 126 },
+  'countdown-timer': { name: 'Countdown Timer', detail: 'Time a task with a custom title and a split-flap display', width: 172 },
   'quick-note': { name: 'Quick Note', detail: 'A scratchpad that saves as you type', width: 0 },
   'drawing-pad': { name: 'Drawing Pad', detail: 'Sketch with a brush and eraser', width: 0 },
   image: { name: 'Image / GIF', detail: 'Crop a photo or animation to fit your dock', width: 0 },
@@ -60,7 +60,12 @@ export const isClockKind = (kind: string): kind is ClockKind => clockKinds.some(
 export const isSpotifyKind = (kind: string): kind is SpotifyKind => spotifyKinds.some((spotify) => spotify === kind);
 export const isWeatherKind = (kind: string): kind is WeatherKind => weatherKinds.some((weather) => weather === kind);
 export const isLayoutWidget = (kind: string) => kind === 'spacer' || kind === 'divider';
-export const isStartWidget = (kind: string): kind is 'start' | 'spacebar-start' => kind === 'start' || kind === 'spacebar-start';
+export const isStartWidget = (kind: string): kind is 'start' => kind === 'start';
+
+interface StoredWidgetKind { kind: string; children?: StoredWidgetKind[] }
+export function hasLegacySpacebarStart(items: readonly StoredWidgetKind[]): boolean {
+  return items.some((item) => item.kind === 'spacebar-start' || hasLegacySpacebarStart(item.children ?? []));
+}
 export const isWidgetContainer = (kind: string): kind is 'widget-group' | 'widget-tray' => kind === 'widget-group' || kind === 'widget-tray';
 export const repeatableWidget = (kind: WidgetKind) => kind === 'folder' || kind === 'clock-plain' || kind === 'image' || isLayoutWidget(kind) || isWidgetContainer(kind);
 

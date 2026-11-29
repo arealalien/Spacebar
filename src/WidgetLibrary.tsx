@@ -8,11 +8,11 @@ import { allWidgets, editWidgets, placeWidget, rowApps, useWidgetDrag, widgetApp
 import { clockKinds, repeatableWidget, spotifyKinds, weatherKinds, widgetCatalog } from './widgetCatalog';
 
 const widgetSections = [
-  { id: 'clocks', name: 'Clocks', icon: Clock3, kinds: clockKinds },
+  { id: 'clocks', name: 'Clocks', icon: Clock3, kinds: [...clockKinds, 'countdown-timer'] as const },
   { id: 'personal', name: 'Personal', icon: NotebookPen, kinds: ['quick-note', 'drawing-pad', 'agenda', 'quick-tasks', 'color-picker', ...weatherKinds] as const },
   { id: 'media', name: 'Media & audio', icon: Headphones, kinds: ['image', ...spotifyKinds, 'volume', 'microphone', 'mixer', 'audio-visualizer'] as const },
   { id: 'performance', name: 'Performance', icon: Cpu, kinds: ['system-rings', 'cpu', 'ram', 'gpu', 'performance', 'network', 'network-usage', 'storage'] as const },
-  { id: 'system', name: 'System', icon: Grid2X2, kinds: ['start', 'spacebar-start', 'tray', 'show-desktop', 'notifications', 'quick-settings', 'keyboard', 'display', 'notification-settings', 'capture'] as const },
+  { id: 'system', name: 'System', icon: Grid2X2, kinds: ['start', 'tray', 'show-desktop', 'notifications', 'quick-settings', 'keyboard', 'display', 'notification-settings', 'capture'] as const },
   { id: 'apps', name: 'Apps & folders', icon: FolderOpen, kinds: ['folder', 'apps'] as const },
   { id: 'layout', name: 'Layout', icon: Columns2, kinds: ['widget-group', 'widget-tray', 'spacer', 'divider'] as const },
 ] as const;

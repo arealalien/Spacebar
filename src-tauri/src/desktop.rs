@@ -1,6 +1,7 @@
 use crate::{
     apps::{self, AppCatalog},
     connectivity,
+    countdown_timer::{self, CountdownStore},
     dock_config::{self, DockStore},
     dock_visibility::{self, ForegroundVisibility},
     image_editor_backdrop,
@@ -44,7 +45,8 @@ use windows_sys::Win32::{
         Dwm::*,
         Gdi::{
             ClientToScreen, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
-            MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+            MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
         },
     },
     UI::{
@@ -115,6 +117,12 @@ fn overlaps_start(layout: DockLayout, panel: Option<Panel>) -> bool {
         && panel.bottom > body.top
 }
 
+fn dock_behind_start(app: &AppHandle, layout: DockLayout, native_start: Option<Panel>) -> bool {
+    let full_screen = app.state::<SystemPanel>().full_screen_start_bounds();
+    overlaps_start(layout, native_start)
+        || overlaps_start(layout, full_screen.map(|bounds| Panel { bounds }))
+}
+
 #[derive(Default)]
 struct Placement(Mutex<DockPlacement>);
 
@@ -143,12 +151,22 @@ pub(crate) fn handle(window: &WebviewWindow) -> Result<HWND, String> {
 }
 
 pub(crate) fn monitor_info(point: POINT) -> Result<MONITORINFO, String> {
+    read_monitor(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) })
+}
+
+pub(crate) fn window_monitor(hwnd: HWND) -> Option<MONITORINFO> {
+    if hwnd.is_null() {
+        return None;
+    }
+    read_monitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }).ok()
+}
+
+fn read_monitor(monitor: HMONITOR) -> Result<MONITORINFO, String> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     unsafe {
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return Err("Windows couldn’t report the monitor usable area.".into());
         }
@@ -1021,7 +1039,7 @@ fn place_dock(
     if dock_placement.layout == Some(new_layout) {
         return replacement.update(settings.replace_taskbar && has_content, settings.auto_hide);
     }
-    let behind_start = overlaps_start(new_layout, app.state::<StartMenu>().panel());
+    let behind_start = dock_behind_start(&app, new_layout, app.state::<StartMenu>().panel());
     let success = unsafe {
         SetWindowPos(
             hwnd,
@@ -1319,7 +1337,7 @@ fn dismiss_dock_surfaces(app: &AppHandle, entering: bool) {
     }
     let system = app.state::<SystemPanel>();
     if entering || !system.start_active() {
-        system_panel::close_system_panel(app.clone(), system);
+        system_panel::hide_system_panel(app.clone(), system);
     }
     let folder = app.state::<OpenFolder>();
     if folder.active() {
@@ -1341,7 +1359,8 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
         return;
     };
     let panel = app.state::<StartMenu>().panel();
-    let behind_start = overlaps_start(layout, panel);
+    let system = app.state::<SystemPanel>();
+    let behind_start = dock_behind_start(app, layout, panel);
     if state.behind_start != behind_start
         && unsafe {
             SetWindowPos(
@@ -1362,7 +1381,7 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
         state.behind_start = behind_start;
     }
     let settings = app.state::<DockStore>().current();
-    let start_open = app.state::<SystemPanel>().start_active();
+    let start_open = system.start_active();
     let drag = app.state::<WidgetDrag>();
     let dragging = drag.active();
     if dragging {
@@ -1478,12 +1497,14 @@ fn track_popup_focus(app: &AppHandle, cursor: POINT) {
     if system.active()
         && !(system_focused
             || (system.from_folder() && folder_focused)
+            || (system.start_active()
+                && app.state::<StartMenu>().dismissing_native_focus(foreground))
             || (!context_focused && system.points_at_trigger(cursor, root)))
     {
         if system.start_active() {
             app.state::<StartMenu>().note_spacebar_focus_loss();
         }
-        system_panel::close_system_panel(app.clone(), app.state());
+        system_panel::hide_system_panel(app.clone(), app.state());
     }
     if folder.active()
         && !(folder_focused
@@ -1518,6 +1539,9 @@ fn watch_pointer(app: AppHandle) {
                 || app.state::<PopupState>().menu_open();
             let dragging = app.state::<WidgetDrag>().active();
             let focus_changed = sampled_foreground != Some(foreground);
+            if focus_changed {
+                start_menu::sample_input_target(foreground);
+            }
             let settings = store.current();
             let suppressed = visibility.sample(foreground, &store, settings.hide_in_fullscreen);
             let active = focus_changed
@@ -1573,6 +1597,9 @@ fn watch_pointer(app: AppHandle) {
                             );
                         }
                         outstanding.store(false, Ordering::Release);
+                        if handle.state::<StartMenu>().input_pending() {
+                            handle.state::<Previews>().wake_watcher();
+                        }
                     })
                     .is_err()
                 {
@@ -1635,7 +1662,9 @@ pub fn run(dock_only: bool) {
         .setup(move |app| {
             app.manage(DockStore::load(app.handle())?);
             app.manage(AppCatalog::load(app.handle())?);
-            app.manage(WidgetContentStore::new(app.path().app_config_dir()?));
+            let config_directory = app.path().app_config_dir()?;
+            app.manage(WidgetContentStore::new(config_directory.clone()));
+            app.manage(CountdownStore::new(config_directory)?);
             for config in &app.config().app.windows {
                 if matches!(config.label.as_str(), "dock-effects" | "image-editor")
                     || (dock_only && config.label == "settings")
@@ -1694,6 +1723,7 @@ pub fn run(dock_only: bool) {
             }
             watch_pointer(app.handle().clone());
             start_menu::watch_keyboard(app.handle().clone());
+            start_launcher::warm_start_apps(app.handle().clone());
             taskbar::watch(app.handle().clone());
             crate::updates::check_on_startup(app.handle().clone());
             Ok(())
@@ -1742,6 +1772,8 @@ pub fn run(dock_only: bool) {
             dock_config::write_app_appearance,
             dock_config::read_saved_docks,
             dock_config::edit_saved_docks,
+            dock_config::share::export_saved_dock,
+            dock_config::share::import_saved_dock,
             apps::list_dock_apps,
             apps::activate_app,
             apps::launch_app,
@@ -1775,6 +1807,7 @@ pub fn run(dock_only: bool) {
             dock_config::save_widgets,
             widget_content::read_widget_content,
             widget_content::write_widget_content,
+            crate::outlook_calendar::fetch_outlook_calendar,
             widget_content::list_drawings,
             widget_content::create_drawing,
             widget_content::read_drawing,
@@ -1783,6 +1816,9 @@ pub fn run(dock_only: bool) {
             widget_content::export_drawing,
             widget_content::read_agenda,
             widget_content::read_quick_tasks,
+            countdown_timer::read_countdown_timer,
+            countdown_timer::edit_countdown_timer,
+            countdown_timer::preview_countdown_chime,
             widget_content::read_weather_preferences,
             widget_content::open_weather_source,
             screen_color::pick_screen_color,
@@ -1796,10 +1832,16 @@ pub fn run(dock_only: bool) {
             widgets::launch_folder_app,
             start_menu::toggle_start_menu,
             start_launcher::read_start_apps,
+            start_launcher::read_start_icons,
             start_launcher::read_start_preferences,
             start_launcher::save_start_preferences,
+            start_launcher::set_start_favorite,
+            start_launcher::edit_start_layout,
+            start_launcher::set_start_folder_app,
             start_launcher::launch_start_app,
             start_launcher::open_start_app_menu,
+            start_launcher::read_start_app_menu,
+            start_launcher::invoke_start_app_menu,
             start_launcher::start_action,
             media::spotify_snapshot,
             media::spotify_control,
@@ -1827,6 +1869,8 @@ pub fn run(dock_only: bool) {
             system_panel::close_system_panel,
             system_panel::read_system_panel,
             system_panel::read_start_backdrop,
+            system_panel::read_start_closing,
+            system_panel::set_start_widget_picker,
             system_panel::read_tray_icons,
             system_panel::activate_tray_icon,
             system_panel::reveal_tray_app,

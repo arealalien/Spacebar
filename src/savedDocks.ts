@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { downloadDockFile, saveImportedDockFile } from './dockShare';
 import { readBrowserDock, writeBrowserDock, type StoredDock } from './dockStorage';
 import { browserSettings, desktop, normalizeSettings, type Settings } from './model';
 import { browserLayout, migrateWidgetItems, settledWidgetEdits } from './widgets';
@@ -32,13 +33,28 @@ function summaries(docks: StoredDock[], activeId: string | null): SavedDockList 
 }
 
 function migrateSavedDocks(docks: StoredDock[]) {
-  return docks.map((dock) => ({ ...dock, items: migrateWidgetItems(dock.items) }));
+  return docks.map((dock) => ({ ...dock, settings: normalizeSettings(dock.settings, dock.items), items: migrateWidgetItems(dock.items) }));
 }
 
 export async function readSavedDocks(): Promise<SavedDockList> {
   if (desktop) return invoke('read_saved_docks');
   const { savedDocks = [], activeDock = null } = readBrowserDock();
   return summaries(migrateSavedDocks(savedDocks), activeDock);
+}
+
+export async function exportSavedDock(id: string) {
+  if (desktop) return invoke<boolean>('export_saved_dock', { id });
+  const dock = readBrowserDock().savedDocks?.find((entry) => entry.id === id);
+  if (!dock) throw new Error('This saved dock is no longer available.');
+  await downloadDockFile(dock);
+  return true;
+}
+
+export async function importSavedDock(file?: File) {
+  if (desktop) return invoke<SavedDockList | null>('import_saved_dock');
+  if (!file) return null;
+  await saveImportedDockFile(file);
+  return readSavedDocks();
 }
 
 export async function editSavedDocks(edit: SavedDockEdit): Promise<SavedDockResult> {

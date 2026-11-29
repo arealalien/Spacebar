@@ -5,6 +5,8 @@ mod apps;
 #[cfg(windows)]
 mod connectivity;
 #[cfg(windows)]
+mod countdown_timer;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod dock_config;
@@ -51,6 +53,8 @@ mod tray_icons;
 mod updates;
 #[cfg(windows)]
 mod usb_drives;
+#[cfg(windows)]
+mod outlook_calendar;
 #[cfg(windows)]
 mod widget_content;
 #[cfg(windows)]

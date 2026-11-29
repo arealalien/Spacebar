@@ -6,6 +6,7 @@ export interface StoredDock {
   name: string;
   settings: Settings;
   items: WidgetItem[];
+  appOrder?: string[];
 }
 
 interface BrowserDock {
@@ -17,6 +18,7 @@ interface BrowserDock {
 }
 
 export const dockStorageKey = 'spacebar.dock';
+export const legacyWidgetStorageKey = 'spacebar.widgets';
 export const browserWidgetsChanged = 'spacebar:widgets-changed';
 
 export function readBrowserDock(): BrowserDock {

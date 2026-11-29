@@ -24,6 +24,7 @@ function NativeSurfaceSnow({ theme }: { theme?: AppAppearance['theme'] }) {
   useLayoutEffect(() => {
     const panel = anchor.current?.parentElement;
     if (!panel) return;
+    const entrance = panel.closest('.start-window') ?? panel;
     const systemLight = matchMedia('(prefers-color-scheme: light)');
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
     const started = performance.now();
@@ -36,7 +37,7 @@ function NativeSurfaceSnow({ theme }: { theme?: AppAppearance['theme'] }) {
     const publish = () => {
       const style = getComputedStyle(panel);
       // The native roof lines up when the panel's entrance animation reaches its resting edge.
-      if (Number(style.opacity) < 1 && performance.now() - started < 280) {
+      if (Number(getComputedStyle(entrance).opacity) < 1 && performance.now() - started < 280) {
         timer = window.setTimeout(publish, 16);
         return;
       }
@@ -109,6 +110,6 @@ function BrowserSurfaceSnow() {
   </span>;
 }
 
-export function SurfaceSnow({ theme }: { theme?: AppAppearance['theme'] } = {}) {
-  return desktop ? <NativeSurfaceSnow theme={theme} /> : <BrowserSurfaceSnow />;
+export function SurfaceSnow({ theme, inline = false }: { theme?: AppAppearance['theme']; inline?: boolean } = {}) {
+  return desktop && !inline ? <NativeSurfaceSnow theme={theme} /> : <BrowserSurfaceSnow />;
 }

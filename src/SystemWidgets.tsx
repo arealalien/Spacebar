@@ -6,7 +6,7 @@ import { dockPopupAnchor } from './widgets';
 import type { ClockKind, SpotifyKind, WidgetKind } from './widgetCatalog';
 import { smoothLine } from './widgetGraph';
 
-type SystemKind = Exclude<WidgetKind, 'apps' | 'start' | 'spacebar-start' | 'folder' | ClockKind | SpotifyKind>;
+type SystemKind = Exclude<WidgetKind, 'apps' | 'start' | 'folder' | ClockKind | SpotifyKind>;
 type Device = 'output' | 'input';
 type AudioLevel = { level: number; muted: boolean };
 type AudioSnapshot = Partial<Record<Device, AudioLevel | null>>;

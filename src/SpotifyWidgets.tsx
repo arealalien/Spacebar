@@ -1,12 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowUpRight, AudioLines, Music2, Volume2, VolumeX } from 'lucide-react';
+import { AudioLines, Music2, Volume2, VolumeX } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { useHoverPopup, type HoverPopupKind } from './HoverPopup';
 import { contrastingInk, defaults, desktop, type Settings } from './model';
 import { Calendar } from './Calendar';
 import { PlaybackControls, type MediaAction } from './PlaybackControls';
 import { sampleSpotifyArtwork, type SpotifyArtworkColors } from './spotifyArtworkColors';
-import { spotify, type SpotifyTimeline, type SpotifyTrack } from './spotifyPlayback';
+import { spotify, type SpotifyTrack } from './spotifyPlayback';
+import { TrackProgress } from './SpotifyProgress';
+import { defaultSpotifyArtworkStyle, spotifyArtworkProgress, type StartSpotifyArtworkStyle } from './startLayout';
 import { useDockAppearance } from './dockAppearance';
 import { SurfaceSnow } from './SurfaceSnow';
 import { useSurfacePayload } from './useSurfacePayload';
@@ -50,221 +52,6 @@ function TrackInfo({ track, specimen, tooltip }: Pick<PlaybackProps, 'track' | '
   </div>;
 }
 
-function playbackTime(seconds: number) {
-  const wholeSeconds = Math.floor(seconds);
-  const minutes = Math.floor(wholeSeconds / 60);
-  const remainder = String(wholeSeconds % 60).padStart(2, '0');
-  return `${minutes}:${remainder}`;
-}
-
-const wavePeriod = 1600;
-const waveCenter = 6;
-const defaultAmplitude = 2.7;
-
-function progressWavePath(width: number, phase: number, amplitude: number) {
-  if (width <= 0) return '';
-  const angle = phase * 2 * Math.PI;
-  const radiansPerPixel = 2 * Math.PI / 32;
-  let path = `M0 ${waveCenter}`;
-  let lastX = 0;
-  let lastY = waveCenter;
-  for (let x = 3; x < width; x += 3) {
-    const edge = Math.min(x, width - x, 12) / 12;
-    const taper = edge * edge * (3 - 2 * edge);
-    const y = waveCenter + amplitude * taper * Math.sin(x * radiansPerPixel - angle);
-    // Joining the sample midpoints keeps the curve smooth as its phase changes.
-    path += `Q${lastX} ${lastY.toFixed(2)} ${(lastX + x) / 2} ${((lastY + y) / 2).toFixed(2)}`;
-    lastX = x;
-    lastY = y;
-  }
-  return `${path}Q${lastX} ${lastY.toFixed(2)} ${width.toFixed(2)} ${waveCenter}`;
-}
-
-function ProgressWave({ active }: { active: boolean }) {
-  const bounds = useRef<HTMLSpanElement>(null);
-  const curve = useRef<SVGPathElement>(null);
-  const width = useRef(0);
-  const phase = useRef(0);
-  const amplitude = useRef(defaultAmplitude);
-  const speed = useRef(1);
-
-  useLayoutEffect(() => {
-    const element = bounds.current;
-    const path = curve.current;
-    if (!element || !path) return;
-    const observer = new ResizeObserver(([entry]) => {
-      width.current = entry.contentRect.width;
-      path.setAttribute('d', progressWavePath(width.current, phase.current, amplitude.current));
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    const path = curve.current;
-    if (!path || !active) return;
-    const motion = matchMedia('(prefers-reduced-motion: no-preference) and (forced-colors: none)');
-    let stop: (() => void) | undefined;
-    const updateMotion = () => {
-      stop?.();
-      stop = undefined;
-      if (!motion.matches) return;
-      let lastFrame = performance.now();
-      let frameTimer = 0;
-      let sampleTimer = 0;
-      let stopped = false;
-      let averageDb: number | undefined;
-      let levelVariation = .4;
-      let targetAmplitude = defaultAmplitude;
-      let targetSpeed = 1;
-
-      const sample = async () => {
-        const peak = await invoke<number | null>('spotify_output_peak').catch(() => null);
-        if (stopped) return;
-        const hasPeak = typeof peak === 'number' && Number.isFinite(peak);
-        if (hasPeak) {
-          const decibels = 20 * Math.log10(Math.max(.001, Math.min(1, peak)));
-          const reference = averageDb ?? decibels;
-          const change = decibels - reference;
-          // Use the track's recent range so even similarly loud peaks produce visible accents.
-          const range = Math.max(.28, levelVariation) * 2.2;
-          const audible = Math.min(1, (decibels + 60) / 20);
-          const intensity = audible * Math.min(1, Math.max(0, .45 + change / range));
-          averageDb = audible > 0 ? reference + change * .035 : undefined;
-          levelVariation = audible > 0 ? levelVariation + (Math.abs(change) - levelVariation) * .035 : .4;
-          targetAmplitude = .75 + 4.25 * intensity;
-          targetSpeed = .42 + 1.78 * intensity;
-        } else {
-          averageDb = undefined;
-          levelVariation = .4;
-          targetAmplitude = defaultAmplitude;
-          targetSpeed = 1;
-        }
-        sampleTimer = window.setTimeout(sample, hasPeak ? 32 : 240);
-      };
-
-      // Repaint the path in unfocused transparent Windows WebViews as well.
-      const draw = () => {
-        const now = performance.now();
-        const elapsed = now - lastFrame;
-        lastFrame = now;
-        const amplitudeResponse = targetAmplitude > amplitude.current ? 30 : 120;
-        amplitude.current = targetAmplitude + (amplitude.current - targetAmplitude) * Math.exp(-elapsed / amplitudeResponse);
-        const previousSpeed = speed.current;
-        const speedResponse = targetSpeed > previousSpeed ? 85 : 275;
-        speed.current = targetSpeed + (previousSpeed - targetSpeed) * Math.exp(-elapsed / speedResponse);
-        // Accumulate movement so changes in speed never restart the wave.
-        const frameSpeed = (previousSpeed + speed.current) / 2;
-        phase.current = (phase.current + frameSpeed * elapsed / wavePeriod) % 1;
-        path.setAttribute('d', progressWavePath(width.current, phase.current, amplitude.current));
-        frameTimer = window.setTimeout(draw, 16);
-      };
-      draw();
-      if (desktop) void sample();
-      stop = () => {
-        stopped = true;
-        window.clearTimeout(frameTimer);
-        window.clearTimeout(sampleTimer);
-      };
-    };
-    updateMotion();
-    motion.addEventListener('change', updateMotion);
-    return () => {
-      stop?.();
-      motion.removeEventListener('change', updateMotion);
-    };
-  }, [active]);
-
-  return <span className="spotify-progress-wave" ref={bounds}>
-    <svg focusable="false"><path ref={curve} /></svg>
-  </span>;
-}
-
-function TrackProgress({ timeline, playing, onError }: {
-  timeline: SpotifyTimeline; playing: boolean; onError: (error: unknown) => void;
-}) {
-  const [now, setNow] = useState(Date.now);
-  const [preview, setPreview] = useState<number>();
-  const [seeking, setSeeking] = useState(false);
-  const [visible, setVisible] = useState(false);
-  const slider = useRef<HTMLInputElement>(null);
-  const rail = useRef<HTMLSpanElement>(null);
-  const advancing = playing && timeline.updatedAt !== null;
-  useEffect(() => {
-    const element = rail.current;
-    if (!element) return;
-    let intersecting = false;
-    const updateVisibility = () => setVisible(intersecting && !document.hidden);
-    const observer = new IntersectionObserver(([entry]) => {
-      intersecting = entry.isIntersecting;
-      updateVisibility();
-    });
-    observer.observe(element);
-    document.addEventListener('visibilitychange', updateVisibility);
-    return () => {
-      observer.disconnect();
-      document.removeEventListener('visibilitychange', updateVisibility);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!advancing || !visible) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 200);
-    return () => window.clearInterval(timer);
-  }, [advancing, visible]);
-
-  const elapsedSinceUpdate = advancing ? Math.max(0, now - (timeline.updatedAt ?? now)) / 1000 : 0;
-  const projected = timeline.position + elapsedSinceUpdate * timeline.playbackRate;
-  const position = Math.min(timeline.duration, preview ?? projected);
-  const elapsed = playbackTime(position);
-  const remaining = playbackTime(Math.ceil(timeline.duration - position));
-  const valueText = `${elapsed} of ${playbackTime(timeline.duration)}`;
-  const minuteDigits = Math.max(2, playbackTime(Math.ceil(timeline.duration)).length - 3);
-  const timeSlot = `${'0'.repeat(minuteDigits)}:00`;
-
-  useEffect(() => {
-    const input = slider.current;
-    if (!input || seeking) return;
-    const seek = async () => {
-      const position = input.valueAsNumber;
-      setSeeking(true);
-      try {
-        await invoke('spotify_control', { action: 'seek', position });
-        await spotify.refresh();
-      } catch (error) {
-        onError(error);
-      } finally {
-        setSeeking(false);
-        setPreview(undefined);
-      }
-    };
-    // The native change event fires when a drag commits. React's onChange also fires as the thumb moves.
-    input.addEventListener('change', seek);
-    return () => input.removeEventListener('change', seek);
-  }, [timeline.canSeek, seeking, onError]);
-
-  const waveActive = visible && playing && !seeking && preview === undefined && position > 0 && position < timeline.duration;
-  return <div className="spotify-progress"
-    style={{ '--played': `${position / timeline.duration * 100}%` } as CSSProperties}>
-    <span className="spotify-progress-time" data-slot={timeSlot} aria-hidden="true"><span>{elapsed}</span></span>
-    <div className="spotify-progress-control">
-      <span className="spotify-progress-rail" ref={rail} aria-hidden="true">
-        <ProgressWave active={waveActive} />
-      </span>
-      {timeline.canSeek
-        ? <input ref={slider} type="range" min={0} max={timeline.duration} step="any" value={position} aria-disabled={seeking}
-            aria-label="Playback position" aria-valuetext={valueText}
-            onChange={(event) => { if (!seeking) setPreview(event.currentTarget.valueAsNumber); }}
-            onPointerDown={(event) => { if (seeking) event.preventDefault(); }}
-            onPointerCancel={() => { if (!seeking) setPreview(undefined); }}
-            onKeyDown={(event) => { if (seeking && event.key !== 'Tab') event.preventDefault(); }} />
-        : <progress aria-label="Playback progress" aria-valuetext={valueText} max={timeline.duration} value={position} />}
-    </div>
-    <span className="spotify-progress-time" data-slot={`−${timeSlot}`} aria-hidden="true"><span>−{remaining}</span></span>
-  </div>;
-}
-
 export function SpotifyFace({ kind, widget, specimen, live, onError }: {
   kind: SpotifyKind; widget?: string; specimen: boolean; live?: boolean; onError?: (error: unknown) => void;
 }) {
@@ -304,15 +91,20 @@ type WidgetPopupDetails = { id: number; kind: HoverPopupKind; keyboard: boolean;
 
 type SpotifyVolume = { level: number; muted: boolean };
 
-function SpotifyVolumeControl({ colors, onError }: { colors?: SpotifyArtworkColors; onError: (error: unknown) => void }) {
+function SpotifyVolumeControl({ colors, playing, onError }: {
+  colors?: SpotifyArtworkColors;
+  playing: boolean;
+  onError: (error: unknown) => void;
+}) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [volume, setVolume] = useState<SpotifyVolume | null>();
+  const [reading, setReading] = useState<SpotifyVolume | null | 'unavailable'>();
   const [draft, setDraft] = useState<number>();
   const pending = useRef<number | undefined>(undefined);
   const writing = useRef(false);
   const revision = useRef(0);
   const expanded = hovered || focused;
+  const volume = typeof reading === 'object' ? reading : undefined;
   const value = draft ?? Math.round((volume?.level ?? 0) * 100);
   const Icon = volume && (volume.muted || value === 0) ? VolumeX : Volume2;
 
@@ -326,9 +118,9 @@ function SpotifyVolumeControl({ colors, onError }: { colors?: SpotifyArtworkColo
       reading = true;
       try {
         const next = await invoke<SpotifyVolume | null>('spotify_volume');
-        if (active && version === revision.current) setVolume(next);
+        if (active && version === revision.current) setReading(next);
       } catch {
-        if (active && version === revision.current) setVolume(null);
+        if (active && version === revision.current) setReading('unavailable');
       } finally {
         reading = false;
       }
@@ -336,7 +128,7 @@ function SpotifyVolumeControl({ colors, onError }: { colors?: SpotifyArtworkColo
     void read();
     const timer = window.setInterval(() => void read(), 1000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [expanded]);
+  }, [expanded, playing]);
 
   async function change(nextValue: number) {
     pending.current = nextValue;
@@ -348,7 +140,7 @@ function SpotifyVolumeControl({ colors, onError }: { colors?: SpotifyArtworkColo
       while (pending.current !== undefined) {
         const next = pending.current;
         pending.current = undefined;
-        setVolume(await invoke<SpotifyVolume | null>('spotify_volume', { level: next / 100 }));
+        setReading(await invoke<SpotifyVolume | null>('spotify_volume', { level: next / 100 }));
       }
     } catch (error) {
       pending.current = undefined;
@@ -373,17 +165,15 @@ function SpotifyVolumeControl({ colors, onError }: { colors?: SpotifyArtworkColo
       {volume ? <div className="slider-field" style={{ '--progress': `${value}%` } as CSSProperties}>
         <input type="range" min="0" max="100" value={value} aria-label="Spotify playback volume"
           aria-valuetext={`${value}%${volume.muted ? ', muted' : ''}`} onChange={(event) => void change(event.currentTarget.valueAsNumber)} />
-      </div> : <span>{volume === undefined ? 'Checking Spotify…' : 'Play Spotify to adjust volume'}</span>}
+      </div> : <span role="status">{reading === undefined ? 'Checking Spotify…'
+        : reading === 'unavailable' || playing ? 'Spotify volume unavailable' : 'Play Spotify to adjust volume'}</span>}
     </div>
   </div>;
 }
 
-function SpotifyPlayerContent({ onOpened, onError }: {
-  onOpened?: () => Promise<void>;
-  onError: (error: unknown) => void;
-}) {
-  const track = spotify.useValue(true);
-  const [opening, setOpening] = useState(false);
+function SpotifyPlayer({ onError, specimen = false }: { onError: (error: unknown) => void; specimen?: boolean }) {
+  const liveTrack = spotify.useValue(!specimen);
+  const track = specimen ? previewTrack : liveTrack;
   const [artworkColors, setArtworkColors] = useState<{ src: string; colors: SpotifyArtworkColors }>();
   const colors = artworkColors && artworkColors.src === track?.artwork ? artworkColors.colors : undefined;
 
@@ -392,36 +182,64 @@ function SpotifyPlayerContent({ onOpened, onError }: {
     setArtworkColors(colors ? { src: image.currentSrc, colors } : undefined);
   }
 
-  async function openSpotify() {
-    setOpening(true);
-    try {
-      await invoke('open_spotify');
-      await onOpened?.();
-    } catch (error) {
-      onError(error);
-    } finally {
-      setOpening(false);
-    }
-  }
-
-  return <>
-    <Artwork track={track} className="spotify-player-cover" onImageLoad={onOpened ? undefined : readArtworkColors} />
-    {onOpened ? <button className="spotify-player-app" type="button" aria-label="Open Spotify" title="Open Spotify"
-      disabled={opening} onClick={() => void openSpotify()}><ArrowUpRight aria-hidden="true" /></button>
-      : <SpotifyVolumeControl colors={colors} onError={onError} />}
+  return <section className="spotify-player" aria-label="Spotify playback">
+    <Artwork track={track} className="spotify-player-cover" onImageLoad={specimen ? undefined : readArtworkColors} />
+    {specimen ? <span className="spotify-volume"><span className="spotify-volume-trigger"><Volume2 /></span></span>
+      : <SpotifyVolumeControl colors={colors} playing={track?.playing ?? false} onError={onError} />}
     <div className="spotify-player-info">
       <TrackInfo track={track} tooltip />
       {track?.timeline && <TrackProgress key={`${track.title}\0${track.artist}`} timeline={track.timeline}
         playing={track.playing} onError={onError} />}
-      <SpotifyControls track={track} onError={onError} />
+      <SpotifyControls track={track} onError={onError} specimen={specimen} />
     </div>
-  </>;
+  </section>;
 }
 
-export function StartSpotify({ onError }: { onError: (error: unknown) => void }) {
-  return <section className="spotify-player start-spotify" aria-label="Spotify">
-    <SpotifyPlayerContent onError={onError} onOpened={() => invoke('close_system_panel')} />
-  </section>;
+export function StartSpotify({ onError, specimen = false }: { onError: (error: unknown) => void; specimen?: boolean }) {
+  return <div className="spotify-player-frame start-spotify">
+    <SpotifyPlayer onError={onError} specimen={specimen} />
+  </div>;
+}
+
+const artworkPreviewTrack: SpotifyTrack = {
+  ...previewTrack,
+  timeline: { position: 64, duration: 150, updatedAt: null, playbackRate: 1, canSeek: false },
+};
+
+export function StartSpotifyArtwork({ onError, specimen = false, style = defaultSpotifyArtworkStyle }: {
+  onError: (error: unknown) => void;
+  specimen?: boolean;
+  style?: StartSpotifyArtworkStyle;
+}) {
+  const liveTrack = spotify.useValue(!specimen);
+  const track = specimen ? artworkPreviewTrack : liveTrack;
+  const player = useRef<HTMLElement>(null);
+  const [lightArtwork, setLightArtwork] = useState<string>();
+  const curved = spotifyArtworkProgress(style) === 'curved';
+
+  function readArtworkTone(image: HTMLImageElement) {
+    const colors = sampleSpotifyArtwork(image);
+    setLightArtwork(colors && contrastingInk(colors.dark) === '#000' ? image.currentSrc : undefined);
+  }
+
+  const alignSkipControls = useCallback((endY: number, slope: number) => {
+    const element = player.current;
+    if (!element) return;
+    element.style.setProperty('--artwork-rail-end', `${endY}px`);
+    element.style.setProperty('--artwork-rail-slope', String(slope));
+    element.style.setProperty('--artwork-rail-angle', `${Math.atan(slope)}rad`);
+  }, []);
+
+  return <div className="start-spotify-artwork" data-shape={style.shape}>
+    <section className="start-spotify-artwork-player" ref={player} aria-label="Spotify Artwork" data-curved={curved || undefined}
+      data-light-artwork={!!lightArtwork && lightArtwork === track?.artwork || undefined}>
+      <Artwork track={track} className="start-spotify-artwork-backdrop" onImageLoad={specimen ? undefined : readArtworkTone} />
+      <TrackInfo track={track} specimen={specimen} tooltip />
+      <SpotifyControls track={track} specimen={specimen} onError={onError} />
+      <TrackProgress key={`${track?.title}\0${track?.artist}`} timeline={track?.timeline} playing={track?.playing ?? false}
+        onError={onError} artwork curved={curved} onRailLayout={specimen ? undefined : alignSkipControls} />
+    </section>
+  </div>;
 }
 
 export function WidgetPopup() {
@@ -505,9 +323,9 @@ export function WidgetPopup() {
     return <WeatherPanel kind={weatherKind} frame={cleanWeather || appearance['data-spotify-style'] ? themedFrame : frame}
       keyboard={popup.keyboard} snow={showSnow} error={error} onError={onError} />;
   }
-  return <main {...themedFrame} className="spotify-player spotify-popup widget-popup-motion" role="dialog" aria-label="Spotify playback">
+  return <main {...themedFrame} className="spotify-player-frame widget-popup-motion" role="dialog" aria-label="Spotify playback">
     {showSnow && <SurfaceSnow />}
-    <SpotifyPlayerContent key={popup.id} onError={onError} />
+    <SpotifyPlayer key={popup.id} onError={onError} />
     {error && <p className="spotify-popup-error" role="alert" title={error}>{error}</p>}
   </main>;
 }

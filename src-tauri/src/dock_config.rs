@@ -1,6 +1,6 @@
 use crate::{
     dock_visibility::same_executable,
-    settings::{save_json, AppAppearance, DockEdge, Material, Settings},
+    settings::{save_json, AppAppearance, DockEdge, Material, Settings, StartMenuKind},
     start_launcher::StartPreferences,
     start_menu, system_panel,
     widgets::{migrate_widget_items, valid_layout, Item, Layout},
@@ -13,6 +13,8 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+
+pub(crate) mod share;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -78,25 +80,31 @@ impl DockData {
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
         {
             data.settings = data.settings.normalized();
-            migrate_widget_items(&mut data.widgets.items);
+            data.settings.migrate_start_menu(migrate_widget_items(&mut data.widgets.items));
             if !valid_layout(&data.widgets.items) {
                 data.widgets = Layout::default();
             }
             data.saved_docks.retain_mut(|dock| {
-                migrate_widget_items(&mut dock.items);
+                dock.settings.migrate_start_menu(migrate_widget_items(&mut dock.items));
                 valid_layout(&dock.items)
             });
             return data;
         }
-        let settings = fs::read(directory.join("settings.json"))
+        let mut settings = fs::read(directory.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
             .unwrap_or_default();
+        let (widgets, legacy_spacebar) = Layout::load_legacy(directory);
+        settings.migrate_start_menu(legacy_spacebar);
         Self {
             settings: settings.normalized(),
-            widgets: Layout::load_legacy(directory),
+            widgets,
             ..Self::default()
         }
+    }
+
+    fn spacebar_start_enabled(&self) -> bool {
+        self.settings.start_menu_kind() == StartMenuKind::Spacebar && self.widgets.uses_start()
     }
 
     fn summaries(&self) -> SavedDocks {
@@ -198,7 +206,7 @@ impl DockStore {
         data.app_appearance
             .get_or_insert_with(|| data.settings.legacy_app_appearance());
         start_menu::set_spacebar_start(
-            data.widgets.uses_spacebar_start(),
+            data.spacebar_start_enabled(),
             data.settings.replace_windows_start,
         );
         Ok(Self {
@@ -255,18 +263,18 @@ impl DockStore {
     }
 
     pub(crate) fn start_preferences(&self) -> Result<StartPreferences, String> {
-        Ok(self.lock()?.start_menu)
+        Ok(self.lock()?.start_menu.clone())
     }
 
-    pub(crate) fn save_start_preferences(
+    pub(crate) fn edit_start_preferences(
         &self,
-        preferences: StartPreferences,
+        edit: impl FnOnce(&mut StartPreferences) -> Result<(), String>,
     ) -> Result<StartPreferences, String> {
         let mut current = self.lock()?;
         let mut next = current.clone();
-        next.start_menu = preferences;
+        edit(&mut next.start_menu)?;
         self.commit(&mut current, next)?;
-        Ok(current.start_menu)
+        Ok(current.start_menu.clone())
     }
 
     pub fn app_order(&self) -> Vec<String> {
@@ -296,9 +304,13 @@ impl DockStore {
 }
 
 fn update_start_mode(app: &AppHandle, data: &DockData) {
-    let installed = data.widgets.uses_spacebar_start();
-    start_menu::set_spacebar_start(installed, data.settings.replace_windows_start);
-    if !installed {
+    let spacebar = data.spacebar_start_enabled();
+    start_menu::set_spacebar_start(spacebar, data.settings.replace_windows_start);
+    let layout_changed = app
+        .state::<system_panel::SystemPanel>()
+        .start_layout()
+        .is_some_and(|layout| layout != data.settings.start_menu_layout);
+    if !spacebar || layout_changed {
         system_panel::close_spacebar_start(app);
     }
 }
@@ -362,6 +374,7 @@ pub fn write_settings(
     let mut current = store.lock()?;
     let mut next = current.clone();
     next.settings = settings.normalized();
+    next.settings.start_menu_kind = next.settings.start_menu_kind.or(current.settings.start_menu_kind);
     store.commit(&mut current, next)?;
     update_start_mode(&app, &current);
     let _ = app.emit("settings-changed", current.settings);
@@ -410,9 +423,14 @@ pub fn edit_saved_docks(
     store: State<'_, DockStore>,
     edit: SavedDockEdit,
 ) -> Result<SavedDockResult, String> {
+    let local_apps = matches!(edit, SavedDockEdit::Load { .. })
+        .then(|| app.state::<crate::apps::AppCatalog>().saved_dock_app_ids());
     let mut current = store.lock()?;
     let mut next = current.clone();
     let loaded = next.edit_saved(edit)?;
+    if let Some(local_apps) = local_apps {
+        share::resolve_app_references(&mut next.widgets.items, &mut next.app_order, local_apps);
+    }
     store.commit(&mut current, next)?;
     if loaded {
         update_start_mode(&app, &current);
@@ -429,6 +447,33 @@ pub fn edit_saved_docks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_both_old_start_widgets_to_one_and_keeps_the_selected_menu() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dock.json");
+        fs::write(&path, serde_json::to_vec(&json!({
+            "settings": { "replaceWindowsStart": true, "startMenuLayout": "full-screen" },
+            "widgets": { "revision": 5, "items": [
+                { "id": "windows", "kind": "start" },
+                { "id": "folder", "kind": "folder", "children": [{ "id": "custom", "kind": "spacebar-start" }] }
+            ] },
+            "savedDocks": [{ "id": "native", "name": "Windows", "settings": {},
+                "items": [{ "id": "start", "kind": "start" }] }]
+        })).unwrap()).unwrap();
+        let mut data = DockData::load(&path, temp.path());
+        assert!(data.spacebar_start_enabled());
+        assert!(data.settings.replace_windows_start);
+        assert_eq!(data.settings.start_menu_layout, crate::settings::StartMenuLayout::FullScreen);
+        let items = serde_json::to_value(&data.widgets.items).unwrap();
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        assert_eq!(items[0]["children"][0], json!({"id":"custom", "kind":"start"}));
+        data.edit_saved(SavedDockEdit::Load { id: "native".into() }).unwrap();
+        assert_eq!(data.settings.start_menu_kind(), StartMenuKind::Native);
+        assert!(!data.spacebar_start_enabled());
+    }
 
     #[test]
     fn migrates_legacy_app_appearance_and_keeps_it_when_loading_a_dock() {
@@ -480,6 +525,25 @@ mod tests {
             serde_json::to_value(&reloaded.start_menu).unwrap(),
             serde_json::json!({"appLayout":"grid"})
         );
+    }
+
+    #[test]
+    fn updating_start_layout_preserves_favorites() {
+        let directory = tempfile::tempdir().unwrap();
+        let data: DockData = serde_json::from_value(serde_json::json!({
+            "startMenu": { "appLayout": "list", "favorites": ["app:editor"] }
+        })).unwrap();
+        let store = DockStore {
+            data: Mutex::new(data),
+            path: directory.path().join("dock.json"),
+        };
+        let saved = store.edit_start_preferences(|current| {
+            current.app_layout = crate::start_launcher::StartAppLayout::Grid;
+            Ok(())
+        }).unwrap();
+        assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::json!({
+            "appLayout": "grid", "favorites": ["app:editor"]
+        }));
     }
 
     #[test]

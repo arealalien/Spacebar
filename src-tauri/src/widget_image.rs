@@ -6,6 +6,7 @@ use image::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
@@ -69,6 +70,73 @@ impl ImageWidget {
     pub(crate) fn valid(&self) -> bool {
         self.crop.valid() && !self.name.is_empty() && self.name.chars().count() <= 255
     }
+
+    pub(crate) fn source_id(&self) -> Uuid {
+        self.source
+    }
+
+    pub(crate) fn read_source(&self, directory: &Path) -> Result<Vec<u8>, String> {
+        read_image(&image_path(directory, self.source, true), MAX_IMPORT)
+    }
+}
+
+// Remove assets created during an import if processing or saving the dock fails.
+pub(crate) struct ImportedImages {
+    directory: PathBuf,
+    sources: HashMap<Uuid, Uuid>,
+    written: Vec<PathBuf>,
+    remaining: usize,
+}
+
+impl ImportedImages {
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            sources: HashMap::new(),
+            written: Vec::new(),
+            remaining: 128 * 1024 * 1024,
+        }
+    }
+
+    pub(crate) fn add(&mut self, image: &mut ImageWidget, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() || bytes.len() > MAX_IMPORT {
+            return Err("A shared widget image is empty or larger than 24 MB.".into());
+        }
+        let cropped = crop_image(bytes, image.crop)?;
+        let existing = self.sources.get(&image.source).copied();
+        let size = cropped.len() + if existing.is_none() { bytes.len() } else { 0 };
+        self.remaining = self.remaining.checked_sub(size)
+            .ok_or("The shared dock contains too many large widget images.")?;
+        let source = existing.unwrap_or_else(Uuid::new_v4);
+        if existing.is_none() {
+            self.write(source, true, bytes)?;
+            self.sources.insert(image.source, source);
+        }
+        let asset = Uuid::new_v4();
+        self.write(asset, false, &cropped)?;
+        image.source = source;
+        image.asset = asset;
+        Ok(())
+    }
+
+    fn write(&mut self, id: Uuid, original: bool, bytes: &[u8]) -> Result<(), String> {
+        let path = image_path(&self.directory, id, original);
+        write_image(&path, bytes)?;
+        self.written.push(path);
+        Ok(())
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.written.clear();
+    }
+}
+
+impl Drop for ImportedImages {
+    fn drop(&mut self) {
+        for path in &self.written {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -77,7 +145,7 @@ pub struct SavedImage {
     source: Uuid,
 }
 
-fn image_directory(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn image_directory(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_config_dir()
         .map(|root| root.join("widget-images"))
