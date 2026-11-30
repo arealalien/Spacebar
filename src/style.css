@@ -2484,12 +2484,12 @@ html:is([data-surface='context'], [data-surface='drag'], [data-surface='folder']
 .start-spotify-artwork-previews .spotify-progress-marker { r: 2px; }
 .start-spotify-artwork-options { position: absolute; z-index: 3; inset: 0; pointer-events: none; }
 .start-spotify-artwork-options > * { pointer-events: auto; }
-.system-panel .start-spotify-artwork-edit {
+.system-panel .start-widget-options-button {
   position: absolute; inset: 9px auto auto 9px; width: 27px; height: 27px;
   padding: 0; border-radius: 50%;
   background: color-mix(in oklab, var(--start-fill) 80%, #14151c); box-shadow: inset 0 0 0 1px #ffffff32;
 }
-.system-panel .start-spotify-artwork-edit:is(:hover, [aria-expanded='true']) { background: color-mix(in oklab, var(--start-fill) 75%, var(--system-panel-accent)); }
+.system-panel .start-widget-options-button:is(:hover, [aria-expanded='true']) { background: color-mix(in oklab, var(--start-fill) 75%, var(--system-panel-accent)); }
 .start-spotify-artwork-choices {
   position: absolute; inset: 41px auto auto 8px; width: 164px; max-width: calc(100% - 16px);
   display: grid; gap: 5px; padding: 6px; border-radius: 11px;
@@ -2807,10 +2807,9 @@ html:is([data-surface='context'], [data-surface='drag'], [data-surface='folder']
   .system-panel[data-full-screen] :is(.start-apps-pane, .start-widgets-pane) { padding-block-start: 8px; }
 }
 .start-widgets-scroll[data-grid] {
-  --start-grid-columns: 4;
+  --start-grid-columns: 8;
   --start-grid-gap: clamp(9px, 1.25vw, 18px);
-  --start-cell-size: clamp(154px, calc((100cqw - (var(--start-grid-columns) - 1) * var(--start-grid-gap) - 8px) / var(--start-grid-columns)), 232px);
-  --start-grid-row: calc((var(--start-cell-size) - var(--start-grid-gap)) / 2);
+  --start-grid-row: var(--start-grid-cell, max(24px, calc((100cqw - (var(--start-grid-columns) - 1) * var(--start-grid-gap) - 11px) / var(--start-grid-columns))));
   display: grid;
   align-content: start;
   grid-template-columns: repeat(var(--start-grid-columns), minmax(0, 1fr));
@@ -2820,64 +2819,52 @@ html:is([data-surface='context'], [data-surface='drag'], [data-surface='folder']
   scrollbar-gutter: stable;
 }
 .start-widgets-scroll[data-grid] .start-widget {
-  --start-widget-span: 2;
-  --start-widget-rows: 2;
   min-width: 0;
   min-height: 0;
-  grid-column: span min(var(--start-grid-columns), var(--start-size-columns, var(--start-widget-span)));
-  grid-row: span var(--start-size-rows, var(--start-widget-rows));
 }
-.start-widgets-scroll[data-grid] .start-widget:is([data-start-widget='quick-tasks'], [data-start-widget='spotify-artwork']) {
-  --start-widget-span: 1;
-}
-.start-widgets-scroll[data-grid] .start-widget[data-start-widget='spotify-artwork'][data-default-size] {
-  justify-self: start;
+.start-widgets-scroll[data-grid] .start-widget[data-start-clock] {
+  --start-clock-ratio: 1;
   align-self: start;
-  inline-size: min(100%, calc(2 * var(--start-grid-row) + var(--start-grid-gap)));
-  aspect-ratio: 1;
+  justify-self: start;
+  inline-size: min(100%, calc(var(--start-clock-ratio) * (var(--start-grid-tile-rows) * (var(--start-grid-row) + var(--start-grid-gap)) - var(--start-grid-gap))));
+  aspect-ratio: var(--start-clock-ratio);
 }
-.start-widgets-scroll[data-grid] .start-widget[data-start-widget='calendar'] { --start-widget-rows: 4; }
-.start-widgets-scroll[data-grid] .start-widget[data-calendar-expanded] {
-  grid-column: 1 / -1;
-  grid-row: span max(4, min(8, calc(var(--start-size-rows, 2) + 1)));
-}
+.start-widgets-scroll[data-grid] .start-widget[data-start-widget='clock'] { --start-clock-ratio: 2; }
 .start-widgets-scroll[data-grid] .start-widget[data-calendar-moving] { z-index: 2; }
 .start-widgets-scroll[data-grid] .start-widget[data-start-widget='countdown-timer'] {
-  --start-timer-columns: min(var(--start-grid-columns), var(--start-size-columns, 1));
   --start-timer-ratio: 2.5;
-  grid-column: span var(--start-timer-columns);
-  grid-row: span var(--start-timer-columns);
   justify-self: start;
   align-self: start;
-  inline-size: min(100%, calc(var(--start-timer-ratio) * ((var(--start-grid-row) + var(--start-grid-gap)) * var(--start-timer-columns) - var(--start-grid-gap))));
+  inline-size: min(100%, calc(var(--start-timer-ratio) * ((var(--start-grid-row) + var(--start-grid-gap)) * var(--start-grid-tile-rows) - var(--start-grid-gap))));
   aspect-ratio: var(--start-timer-ratio);
   container-type: inline-size;
 }
-.start-widgets-scroll[data-grid] .start-widget[data-start-widget='countdown-timer']:has(.countdown-editor) {
-  --start-timer-columns: min(var(--start-grid-columns), max(2, var(--start-size-columns, 1)));
-  grid-row: span max(4, var(--start-timer-columns));
+.start-widgets-scroll[data-grid] .start-widget[data-timer-expanded] {
   inline-size: 100%;
   align-self: stretch;
   aspect-ratio: auto;
 }
 @container start-widgets (max-width: 650px) {
-  .start-widgets-scroll[data-grid] {
-    --start-grid-columns: 2;
-    --start-cell-size: clamp(158px, 30cqw, 184px);
-  }
-  .start-widgets-scroll[data-grid] .start-widget[data-start-widget='calendar'] { --start-widget-rows: 3; }
+  .start-widgets-scroll[data-grid] { --start-grid-columns: 4; }
 }
 @container start-widgets (max-width: 309px) {
-  .start-widgets-scroll[data-grid] { --start-grid-columns: 1; }
+  .start-widgets-scroll[data-grid] { --start-grid-columns: 2; }
 }
-.start-widgets-scroll[data-grid] > :is(.start-widget-drop-end, .start-widget-note) { grid-column: 1 / -1; }
-.start-widgets-scroll[data-grid] .start-widget-drop-end:not([data-empty='true']) { align-self: start; min-height: 42px; }
-.start-window .start-widgets-scroll[data-grid] .start-widget[data-insertion]::after {
-  inset: 5px auto 5px 0;
-  width: 3px;
-  height: auto;
+.start-widgets-scroll[data-grid] > .start-widget-note { grid-column: 1 / -1; }
+.start-grid-slot, .start-grid-preview { border-radius: 14px; pointer-events: none; }
+.start-grid-slot {
+  border: 1px solid #ffffff23;
+  background: #ffffff06;
 }
-.start-window .start-widgets-scroll[data-grid] .start-widget[data-insertion='after']::after { inset-inline: auto 0; }
+.start-grid-preview {
+  --start-slot-highlight: var(--focus-ring);
+  z-index: 4;
+  border: 2px solid var(--start-slot-highlight);
+  background: color-mix(in oklab, var(--start-slot-highlight) 16%, transparent);
+}
+.start-grid-preview[data-valid='false'] {
+  --start-slot-highlight: #ff9cac;
+}
 .start-widgets-scroll[data-grid] :is(.start-widget-content, .start-widget-content > *) { height: 100%; min-height: 0; }
 .start-widgets-scroll[data-grid] .start-widget-surface {
   padding: clamp(12px, 1.25vw, 19px);

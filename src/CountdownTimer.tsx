@@ -164,8 +164,9 @@ function TimerEditor({ id, timer, busy, autoFocus, onAction, onError, onClose }:
   </form>;
 }
 
-export function CountdownWidget({ surface, specimen = false, active = true, onError }: {
+export function CountdownWidget({ surface, specimen = false, active = true, onError, editorOpen, onEditorChange }: {
   surface: Surface; specimen?: boolean; active?: boolean; onError?: (error: unknown) => void;
+  editorOpen?: boolean; onEditorChange?: (open: boolean) => void;
 }) {
   const dock = surface === 'dock';
   const demo = specimen || !desktop;
@@ -175,11 +176,17 @@ export function CountdownWidget({ surface, specimen = false, active = true, onEr
   const running = timer.phase === 'running' && seconds > 0;
   const done = timer.phase === 'running' && seconds === 0;
   const waiting = !demo && !state.timer;
-  const [editing, setEditing] = useState(false);
+  const [localEditing, setLocalEditing] = useState(false);
+  const editing = editorOpen ?? localEditing;
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const titleButton = useRef<HTMLButtonElement>(null);
   const editorId = useId();
+
+  function setEditing(next: boolean) {
+    if (editorOpen === undefined) setLocalEditing(next);
+    onEditorChange?.(next);
+  }
 
   async function act(action: Action) {
     if (pending.current) return false;

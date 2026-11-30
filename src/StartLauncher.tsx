@@ -7,6 +7,7 @@ import { StartShortcuts } from './StartShortcuts';
 import { StartWidgetPicker, StartWidgets } from './StartWidgets';
 import { useStartApps, useStartIcons, type StartApp } from './startAppCatalog';
 import { defaultFullScreenWidgets, defaultStartWidgets, useStartReorder, type StartLayoutEdit, type StartPickerPlacement, type StartPreferences, type StartShortcut } from './startLayout';
+import { useStartWidgetGrid } from './useStartWidgetGrid';
 
 const powerOptions = {
   lock: { label: 'Lock', icon: LockKeyhole },
@@ -296,7 +297,7 @@ export function StartLauncher({ fullScreen, onClose, onError, decoration, error 
   const [menu, setMenu] = useState<StartAppMenuTarget>();
   const favorites = preferences?.favorites ?? noFavorites;
   const widgets = fullScreen ? preferences?.widgetGrid ?? defaultFullScreenWidgets : preferences?.widgetStack ?? defaultStartWidgets;
-  const widgetReorder = useStartReorder(widgets, editing && !saving, fullScreen, (widget, anchor, before) => {
+  const widgetReorder = useStartReorder(widgets, !fullScreen && editing && !saving, false, (widget, anchor, before) => {
     if (!widgets.includes(widget)) {
       void editLayout({ type: 'add-widget', widget, anchor, before });
     } else {
@@ -304,6 +305,8 @@ export function StartLauncher({ fullScreen, onClose, onError, decoration, error 
       if (target && target !== widget) void editLayout({ type: 'move-widget', widget, anchor: target, before });
     }
   });
+  const widgetGrid = useStartWidgetGrid({ widgets, fullScreen, editing, saving, sizes: preferences?.widgetSizes,
+    slots: preferences?.widgetSlots, onEdit: editLayout });
 
   async function setPickerVisible(visible: boolean) {
     if (fullScreen) {
@@ -446,9 +449,9 @@ export function StartLauncher({ fullScreen, onClose, onError, decoration, error 
                   aria-pressed={preferences?.appLayout === 'grid'} onClick={() => void changeLayout('grid')}><LayoutGrid size={15} /></button>
               </div>} />
           <StartWidgets widgets={widgets} fullScreen={fullScreen} sizes={fullScreen ? preferences?.widgetSizes : undefined}
-            artworkStyle={preferences?.spotifyArtworkStyle}
+            artworkStyle={preferences?.spotifyArtworkStyle} clockStyles={preferences?.clockStyles}
             folders={preferences?.appFolders} apps={catalog.apps} editing={editing} saving={saving} busy={!!pending}
-            reorder={widgetReorder} pickerOpen={!!picker} pickerPending={pickerPending}
+            reorder={widgetReorder} grid={widgetGrid} pickerOpen={!!picker} pickerPending={pickerPending}
             onPicker={() => { if (picker) void closePicker(); else void setPickerVisible(true); }}
             onLaunch={launch} onEdit={editLayout} onMembership={setMembership} onError={onError} />
         </div>
@@ -458,8 +461,8 @@ export function StartLauncher({ fullScreen, onClose, onError, decoration, error 
         {error && <p className="system-panel-error" role="alert">{error}</p>}
       </div>
     </div>
-    {editing && picker && <StartWidgetPicker widgets={widgets} fullScreen={fullScreen} reorder={widgetReorder} saving={saving}
-      onError={onError} onClose={() => void closePicker()} onAdd={(widget) => editLayout({ type: 'add-widget', widget })} />}
+    {editing && picker && <StartWidgetPicker widgets={widgets} fullScreen={fullScreen} drag={fullScreen ? widgetGrid : widgetReorder} saving={saving}
+      onError={onError} onClose={() => void closePicker()} onAdd={fullScreen ? widgetGrid.add : (widget) => editLayout({ type: 'add-widget', widget })} />}
     {menu && <StartAppMenu key={menu.app.id} target={menu} favorite={favorites.includes(menu.app.favoriteKey)}
       canFavorite={!!preferences && !saving} dismiss={dismissMenu} onFavorite={() => void toggleFavorite(menu)}
       folders={widgets.includes('app-folders') ? preferences?.appFolders : undefined}

@@ -1,11 +1,12 @@
-import { X } from 'lucide-react';
+import { CalendarDays, X } from 'lucide-react';
 import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { EventLabelPicker } from './EventLabelPicker';
-import { addDays, dateKey, itemDateRange, itemTime, type CalendarEvent, type CalendarItem, type CalendarLabel } from './model';
-import type { useOutlookCalendar } from './useOutlookCalendar';
+import { addDays, calendarSourceInfo, calendarSources, dateKey, itemDateRange, itemTime,
+  type CalendarEvent, type CalendarFeedSettings, type CalendarLabel, type CalendarSource, type ImportedCalendarItem } from './model';
+import type { CalendarFeed } from './useCalendarFeed';
 
-function CalendarDialog({ title, children, busy = false, eventEditor = false, onClose }: {
-  title: string; children: ReactNode; busy?: boolean; eventEditor?: boolean; onClose: () => void;
+function CalendarDialog({ title, children, busy = false, eventEditor = false, className = '', onClose }: {
+  title: string; children: ReactNode; busy?: boolean; eventEditor?: boolean; className?: string; onClose: () => void;
 }) {
   const titleId = useId();
   const editor = useRef<HTMLDialogElement>(null);
@@ -18,7 +19,7 @@ function CalendarDialog({ title, children, busy = false, eventEditor = false, on
     return () => dialog.close();
   }, []);
 
-  return <dialog ref={editor} className="calendar-dialog" data-event-editor={eventEditor || undefined} aria-labelledby={titleId}
+  return <dialog ref={editor} className={`calendar-dialog ${className}`} data-event-editor={eventEditor || undefined} aria-labelledby={titleId}
     onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
     onKeyDown={(event) => {
       if (event.key !== 'Escape') return;
@@ -133,61 +134,112 @@ export function EventEditor({ day, hour, event, labels, onSave, onSaveLabel, onD
   </CalendarDialog>;
 }
 
-export function OutlookEventDialog({ event, onClose }: { event: CalendarItem; onClose: () => void }) {
+export function ImportedEventDialog({ event, onClose }: { event: ImportedCalendarItem; onClose: () => void }) {
   return <CalendarDialog title={event.title} onClose={onClose}>
     <div className="calendar-event-details">
       <p>{itemDateRange(event)} · {itemTime(event)}</p>
       <div className="calendar-event-tags">
-        <span>Outlook</span>{event.label && <span>{event.label}</span>}
+        <span data-color={event.color}>{calendarSourceInfo[event.source].name}</span>{event.label && <span>{event.label}</span>}
       </div>
       {event.details && <p className="calendar-event-description">{event.details}</p>}
     </div>
   </CalendarDialog>;
 }
 
-export function CalendarSources({ outlook, onClose }: { outlook: ReturnType<typeof useOutlookCalendar>; onClose: () => void }) {
+export function CalendarSourceToggle({ source, feed, inline = false }: { source: CalendarSource; feed: CalendarFeed; inline?: boolean }) {
+  const { name, shortName, color } = calendarSourceInfo[source];
+  const label = `Show ${name} events`;
+  return <button type="button" className={inline ? 'calendar-source-toggle' : 'calendar-source-switch'} role="switch"
+    data-color={color} aria-label={label} title={label} aria-checked={feed.settings.visible} disabled={feed.saving}
+    onClick={feed.toggleVisible}>
+    <i aria-hidden="true" />{inline && shortName}
+  </button>;
+}
+
+function CalendarSourceForm({ id, source, feed }: { id: string; source: CalendarSource; feed: CalendarFeed }) {
   const [draft, setDraft] = useState<string>();
   const [error, setError] = useState('');
-  const { settings, saving } = outlook;
+  const { name } = calendarSourceInfo[source];
+  const { settings, saving } = feed;
   const url = draft ?? settings.url;
 
-  async function change(settings: typeof outlook.settings, connect = false) {
+  async function change(next: CalendarFeedSettings, connect = false) {
     setError('');
     try {
-      await outlook.save(settings, connect);
+      await feed.save(next, connect);
       setDraft(undefined);
     } catch (reason) {
-      setError(typeof reason === 'string' ? reason : 'Couldn’t connect this Outlook calendar.');
+      setError(typeof reason === 'string' ? reason : `Couldn’t update this ${name} connection.`);
     }
   }
 
-  return <CalendarDialog title="Outlook calendar" busy={saving} onClose={onClose}>
-    {outlook.loading ? <p className="calendar-source-message" role="status">Loading Outlook settings…</p> : outlook.settingsError ?
-      <div className="calendar-source-actions"><p role="alert">Couldn’t read Outlook settings.</p>
-        <button type="button" onClick={outlook.retrySettings}>Retry</button></div> :
-      <form className="calendar-dialog-form" onSubmit={(event) => {
-        event.preventDefault();
-        if (url.trim()) void change({ url: url.trim(), visible: true }, true);
-      }}>
-        <p className="calendar-source-message">In Outlook on the web, open <strong>Settings → Calendar → Shared calendars</strong> and copy the published ICS link. Anyone with that link can see the details Outlook publishes.</p>
-        <label className="calendar-field">Outlook ICS link<input type="password" autoComplete="off" spellCheck={false} maxLength={4096}
-          required data-calendar-focus value={url} placeholder="Paste the published ICS link" readOnly={saving}
-          onChange={(event) => { setDraft(event.currentTarget.value); setError(''); }} /></label>
-        {settings.url && <div className="calendar-source-actions">
-          <label className="calendar-checkbox"><input type="checkbox" checked={settings.visible} disabled={saving}
-            onChange={(event) => void change({ ...settings, visible: event.currentTarget.checked })} />Show Outlook events</label>
-          <button type="button" disabled={saving || outlook.refreshing || !settings.visible} onClick={outlook.refresh}>Refresh</button>
-        </div>}
-        {outlook.refreshing && <p className="calendar-source-message" role="status">Refreshing Outlook…</p>}
-        {error && <p className="calendar-dialog-error" role="alert">{error}</p>}
-        {!error && outlook.feedError && settings.visible && <p className="calendar-dialog-error" role="alert">Couldn’t refresh Outlook. Try Refresh or update the link.</p>}
-        <footer className="calendar-dialog-actions">
-          {settings.url && <button type="button" className="calendar-remove" disabled={saving}
-            onClick={() => void change({ url: '', visible: false })}>Disconnect</button>}
-          <button type="submit" className="calendar-primary" disabled={saving || !url.trim() || url.trim() === settings.url}>
-            {saving ? 'Saving…' : settings.url ? 'Update link' : 'Connect'}
-          </button>
-        </footer>
-      </form>}
+  return <form id={id} className="calendar-dialog-form calendar-source-form" onSubmit={(event) => {
+    event.preventDefault();
+    const nextUrl = url.trim();
+    if (nextUrl && nextUrl !== settings.url) void change({ url: nextUrl, visible: settings.url ? settings.visible : true }, true);
+  }}>
+    <p className="calendar-source-message">{source === 'google'
+      ? <>Open your calendar’s settings on Google Calendar and copy the <strong>Secret address in iCal format</strong> under <strong>Integrate calendar</strong>.</>
+      : <>In Outlook on the web, go to <strong>Settings → Calendar → Shared calendars</strong> and copy the published ICS link.</>}</p>
+    <label className="calendar-field">{name} {source === 'google' ? 'iCal link' : 'ICS link'}
+      <input type="password" autoComplete="off" spellCheck={false} maxLength={4096} required autoFocus value={url}
+        placeholder={source === 'google' ? 'Paste the private iCal link' : 'Paste the published ICS link'} readOnly={saving}
+        onChange={(event) => { setDraft(event.currentTarget.value); setError(''); }} />
+    </label>
+    {error && <p className="calendar-dialog-error" role="alert">{error}</p>}
+    {!error && feed.feedError && settings.visible && <p className="calendar-dialog-error" role="alert">Couldn’t refresh {name}. Try again or update the link.</p>}
+    <footer className="calendar-dialog-actions">
+      {settings.url && <>
+        <button type="button" className="calendar-remove" disabled={saving}
+          onClick={() => void change({ url: '', visible: false })}>Disconnect</button>
+        <button type="button" className="calendar-secondary" disabled={saving || feed.refreshing || !settings.visible}
+          onClick={feed.refresh}>Refresh</button>
+      </>}
+      <button type="submit" className="calendar-primary" disabled={saving || !url.trim() || url.trim() === settings.url}>
+        {saving ? 'Saving…' : settings.url ? 'Update link' : 'Connect'}
+      </button>
+    </footer>
+  </form>;
+}
+
+function CalendarSourceRow({ source, feed, expanded, onExpand }: {
+  source: CalendarSource; feed: CalendarFeed; expanded: boolean; onExpand: () => void;
+}) {
+  const formId = useId();
+  const titleId = useId();
+  const { name, color } = calendarSourceInfo[source];
+  const connected = !!feed.settings.url;
+  const status = feed.loading ? 'Loading…' : feed.settingsError ? 'Settings unavailable' : feed.refreshing ? 'Refreshing…'
+    : connected ? 'Connected' : 'Not connected';
+
+  return <section className="calendar-source-card" aria-labelledby={titleId}>
+    <div className="calendar-source-row">
+      <span className="calendar-source-mark" data-color={color}><CalendarDays size={17} aria-hidden="true" /></span>
+      <div className="calendar-source-name">
+        <h4 id={titleId}>{name}</h4>
+        <p>{status}</p>
+      </div>
+      <div className="calendar-source-actions">
+        {connected && <CalendarSourceToggle source={source} feed={feed} />}
+        {feed.settingsError ? <button type="button" aria-label={`Retry ${name} settings`} onClick={feed.retrySettings}>Retry</button>
+          : <button type="button" aria-label={connected ? `Manage ${name}` : `Set up ${name}`}
+            aria-expanded={expanded} aria-controls={expanded ? formId : undefined} disabled={feed.loading || feed.saving}
+            onClick={onExpand}>{connected ? 'Manage' : 'Set up'}</button>}
+      </div>
+    </div>
+    {feed.visibilityError && <p className="calendar-dialog-error" role="alert">Couldn’t update visibility for {name}.</p>}
+    {!expanded && feed.feedError && feed.settings.visible && <p className="calendar-dialog-error" role="alert">Couldn’t refresh {name}.</p>}
+    {expanded && <CalendarSourceForm id={formId} source={source} feed={feed} />}
+  </section>;
+}
+
+export function CalendarSources({ feeds, onClose }: { feeds: Record<CalendarSource, CalendarFeed>; onClose: () => void }) {
+  const [expanded, setExpanded] = useState<CalendarSource>();
+  return <CalendarDialog title="Calendar sources" className="calendar-sources-dialog"
+    busy={calendarSources.some(source => feeds[source].saving)} onClose={onClose}>
+    <div className="calendar-source-list">
+      {calendarSources.map(source => <CalendarSourceRow key={source} source={source} feed={feeds[source]}
+        expanded={expanded === source} onExpand={() => setExpanded(expanded === source ? undefined : source)} />)}
+    </div>
   </CalendarDialog>;
 }

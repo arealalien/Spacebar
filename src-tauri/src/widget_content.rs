@@ -1,4 +1,5 @@
-use crate::{outlook_calendar::OutlookCalendarSettings, widget_popup::WidgetPopup};
+use crate::calendar_feeds::{CalendarFeedSettings, CalendarProvider};
+use crate::widget_popup::WidgetPopup;
 use crate::{apps::launch_file, settings::save_json, widgets::valid_color};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -33,6 +34,7 @@ pub enum ContentKind {
     CalendarNotes,
     CalendarEvents,
     OutlookCalendar,
+    GoogleCalendar,
     QuickTasks,
     ColorPicker,
     Weather,
@@ -46,6 +48,7 @@ impl ContentKind {
             Self::CalendarNotes => "calendar-notes.json",
             Self::CalendarEvents => "calendar-events.json",
             Self::OutlookCalendar => "outlook-calendar.json",
+            Self::GoogleCalendar => "google-calendar.json",
             Self::QuickTasks => "quick-tasks.json",
             Self::ColorPicker => "color-picker.json",
             Self::Weather => "weather.json",
@@ -326,7 +329,8 @@ pub enum WidgetContent {
     Agenda(Vec<AgendaEvent>),
     CalendarNotes(BTreeMap<String, String>),
     CalendarEvents(CalendarSchedule),
-    OutlookCalendar(OutlookCalendarSettings),
+    OutlookCalendar(CalendarFeedSettings),
+    GoogleCalendar(CalendarFeedSettings),
     QuickTasks(Vec<QuickTask>),
     ColorPicker(Vec<String>),
     Weather(WeatherPreferences),
@@ -511,8 +515,10 @@ impl WidgetContentStore {
             }
             WidgetContent::CalendarEvents(schedule) if schedule.valid() => save_json(&path(CalendarEvents), schedule),
             WidgetContent::CalendarEvents(_) => Err("Check the event’s title, label, and start and end times.".into()),
-            WidgetContent::OutlookCalendar(settings) if settings.valid() => save_json(&path(OutlookCalendar), settings),
-            WidgetContent::OutlookCalendar(_) => Err("Enter the published ICS link from Outlook.".into()),
+            WidgetContent::OutlookCalendar(settings) if settings.valid_for(CalendarProvider::Outlook) => save_json(&path(OutlookCalendar), settings),
+            WidgetContent::OutlookCalendar(_) => Err(CalendarProvider::Outlook.invalid_link().into()),
+            WidgetContent::GoogleCalendar(settings) if settings.valid_for(CalendarProvider::Google) => save_json(&path(GoogleCalendar), settings),
+            WidgetContent::GoogleCalendar(_) => Err(CalendarProvider::Google.invalid_link().into()),
             WidgetContent::QuickTasks(tasks) => {
                 if tasks.len() > 128 {
                     return Err("Quick Tasks can hold up to 128 tasks.".into());
@@ -787,6 +793,24 @@ fn calendar_migrates_existing_labels_and_keeps_event_links_after_customization()
     assert!(store.write(&WidgetContent::CalendarEvents(reopened)).is_err());
 }
 
+#[test]
+fn saves_google_visibility_independently_of_existing_outlook_settings() {
+    use serde_json::{from_value, json, Value};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = WidgetContentStore::new(directory.path().to_owned());
+    let outlook = json!({"url": "https://outlook.office.com/owa/calendar/example/calendar.ics", "visible": true});
+    let google = json!({"url": "https://calendar.google.com/calendar/ical/example/private-sample/basic.ics", "visible": false});
+
+    save_json(&store.directory.join(ContentKind::OutlookCalendar.file()), &outlook).unwrap();
+    store.write(&WidgetContent::GoogleCalendar(from_value(google.clone()).unwrap())).unwrap();
+    assert!(store.write(&WidgetContent::GoogleCalendar(from_value(outlook.clone()).unwrap())).is_err());
+
+    let reopened = WidgetContentStore::new(directory.path().to_owned());
+    assert_eq!(reopened.read::<Value>(ContentKind::OutlookCalendar).unwrap(), outlook);
+    assert_eq!(reopened.read::<Value>(ContentKind::GoogleCalendar).unwrap(), google);
+}
+
 #[tauri::command]
 pub async fn read_widget_content(
     app: AppHandle,
@@ -806,6 +830,7 @@ pub async fn read_widget_content(
             ContentKind::CalendarNotes => store.read(kind).map(WidgetContent::CalendarNotes),
             ContentKind::CalendarEvents => store.read_calendar_events().map(WidgetContent::CalendarEvents),
             ContentKind::OutlookCalendar => store.read(kind).map(WidgetContent::OutlookCalendar),
+            ContentKind::GoogleCalendar => store.read(kind).map(WidgetContent::GoogleCalendar),
             ContentKind::QuickTasks => store.read(kind).map(WidgetContent::QuickTasks),
             ContentKind::ColorPicker => store.read(kind).map(WidgetContent::ColorPicker),
             ContentKind::Weather => store.read(kind).map(WidgetContent::Weather),

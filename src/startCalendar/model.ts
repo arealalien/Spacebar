@@ -25,9 +25,18 @@ export interface CalendarSchedule {
   labels: CalendarLabel[];
 }
 
-export type CalendarItem = CalendarEvent & { label: string; color: CalendarColor; source: 'local' | 'outlook' };
+export const calendarSources = ['outlook', 'google'] as const;
+export type CalendarSource = typeof calendarSources[number];
+export const calendarSourceInfo = {
+  outlook: { name: 'Outlook', shortName: 'Outlook', color: 'sky' },
+  google: { name: 'Google Calendar', shortName: 'Google', color: 'mint' },
+} as const satisfies Record<CalendarSource, { name: string; shortName: string; color: CalendarColor }>;
+
+type DisplayedCalendarEvent = CalendarEvent & { label: string; color: CalendarColor };
+export type ImportedCalendarItem = DisplayedCalendarEvent & { source: CalendarSource };
+export type CalendarItem = (DisplayedCalendarEvent & { source: 'local' }) | ImportedCalendarItem;
 export type DayIndex = Map<string, CalendarItem[]>;
-export interface OutlookCalendarSettings { url: string; visible: boolean }
+export interface CalendarFeedSettings { url: string; visible: boolean }
 
 export const monthLabel = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
 export const monthName = new Intl.DateTimeFormat(undefined, { month: 'long' });

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 export interface SpotifyArtworkColors {
   dark: string;
   bright: string;
+  gradient: [string, string, string];
 }
 
 let lastArtwork: { src: string; colors?: SpotifyArtworkColors } | undefined;
@@ -66,6 +67,7 @@ export function sampleSpotifyArtwork(image: HTMLImageElement): SpotifyArtworkCol
 
   let dark = { color: '', score: -1 };
   let bright = dark;
+  const colors: { color: string; rgb: number[]; weight: number }[] = [];
   for (const { red, green, blue, count } of swatches.values()) {
     if (count < Math.min(4, largest)) continue;
     const highest = Math.max(red, green, blue) / count / 255;
@@ -75,9 +77,25 @@ export function sampleSpotifyArtwork(image: HTMLImageElement): SpotifyArtworkCol
     const coverage = Math.sqrt(count);
     const darkScore = coverage * (1 - lightness) ** 2;
     const brightScore = coverage * (.2 + 5 * chroma) * (.25 + lightness);
-    const color = '#' + [red, green, blue].map((channel) => Math.round(channel / count).toString(16).padStart(2, '0')).join('');
+    const rgb = [red, green, blue].map(channel => Math.round(channel / count));
+    const color = '#' + rgb.map(channel => channel.toString(16).padStart(2, '0')).join('');
+    colors.push({ color, rgb, weight: coverage * (.55 + chroma) });
     if (darkScore > dark.score) dark = { color, score: darkScore };
     if (brightScore > bright.score) bright = { color, score: brightScore };
   }
-  return { dark: dark.color, bright: bright.color };
+  const picked = [colors.find(color => color.color === bright.color)!];
+  while (picked.length < 3) {
+    let next = picked[0];
+    let best = 0;
+    for (const candidate of colors) {
+      const distance = Math.min(...picked.map(({ rgb }) => Math.hypot(
+        candidate.rgb[0] - rgb[0], candidate.rgb[1] - rgb[1], candidate.rgb[2] - rgb[2],
+      )));
+      // Favor a different part of the cover without elevating a handful of stray pixels.
+      const score = distance * Math.sqrt(candidate.weight);
+      if (score > best) { best = score; next = candidate; }
+    }
+    picked.push(next);
+  }
+  return { dark: dark.color, bright: bright.color, gradient: [picked[0].color, picked[1].color, picked[2].color] };
 }

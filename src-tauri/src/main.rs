@@ -54,7 +54,7 @@ mod updates;
 #[cfg(windows)]
 mod usb_drives;
 #[cfg(windows)]
-mod outlook_calendar;
+mod calendar_feeds;
 #[cfg(windows)]
 mod widget_content;
 #[cfg(windows)]

@@ -1,0 +1,310 @@
+@property --start-clock-first {
+  syntax: '<color>'; inherits: true; initial-value: #7299e4;
+}
+@property --start-clock-second {
+  syntax: '<color>'; inherits: true; initial-value: #63c5d6;
+}
+@property --start-clock-third {
+  syntax: '<color>'; inherits: true; initial-value: #ad92db;
+}
+
+.start-clock {
+  --clock-ink: #192334;
+  --clock-accent: #bf3851;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  container: start-clock / size;
+  inline-size: 100%;
+  aspect-ratio: 1;
+  border: 1px solid #ffffff6e;
+  border-radius: 13%;
+  color: var(--clock-ink);
+  background: linear-gradient(150deg, #f8fbffba, #cfdaed84 67%, #dae5f49c);
+  backdrop-filter: blur(9px);
+}
+.start-clock[data-finish='spotify'] {
+  --clock-accent: color-mix(in oklab, var(--start-clock-first) 43%, #19284f);
+  --clock-glow-first: color-mix(in srgb, var(--start-clock-first) 39%, #f1f3ff);
+  --clock-glow-second: color-mix(in srgb, var(--start-clock-second) 39%, #e8faff);
+  --clock-glow-third: color-mix(in srgb, var(--start-clock-third) 39%, #fcf3ff);
+  background: #e5ecf8ed;
+}
+@supports (color: oklch(from #123 clamp(.68, l, .91) c h)) {
+  .start-clock[data-finish='spotify'] {
+    --clock-glow-first: oklch(from var(--start-clock-first) clamp(.68, l, .91) calc(c * .86) h);
+    --clock-glow-second: oklch(from var(--start-clock-second) clamp(.68, l, .92) calc(c * .85) h);
+    --clock-glow-third: oklch(from var(--start-clock-third) clamp(.68, l, .92) calc(c * .88) h);
+  }
+}
+.start-clock[data-finish='spotify']::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -16%;
+  background:
+    radial-gradient(ellipse 54% 67% at 26% 28%, var(--clock-glow-first), transparent 92%),
+    radial-gradient(ellipse 55% 63% at 70% 78%, var(--clock-glow-second), transparent 92%),
+    radial-gradient(ellipse 65% 58% at 79% 25%, var(--clock-glow-third), transparent 96%);
+}
+.start-clock > time { position: absolute; inset: 0; display: block; }
+.start-clock[data-face='clock'] {
+  aspect-ratio: 2;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  backdrop-filter: none;
+}
+.start-clock-plain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-items: center;
+  gap: 3cqh;
+  block-size: 100%;
+  padding: 3cqh 3cqw;
+  text-align: center;
+}
+.start-clock-plain-date {
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--system-panel-muted);
+  font: 540 min(7cqw, 16cqh)/1.16 var(--body);
+}
+.start-clock-plain-reading {
+  display: flex;
+  align-items: baseline;
+  gap: .12em;
+  white-space: nowrap;
+  font: 520 min(30cqw, 66cqh)/.96 var(--body);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.04em;
+}
+.start-clock-plain-reading small { font-size: .23em; letter-spacing: 0; }
+.start-clock-dial {
+  position: absolute;
+  inset: 4.7%;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #ffffff0d 18%, #ffffff45 77%, #ffffff76);
+  box-shadow: inset 0 0 0 .9cqw #ffffff55, 0 1cqw 3.5cqw #16223b20;
+}
+.start-clock-tick, .start-clock-numeral, .start-clock-arm, .start-clock-hands { position: absolute; inset: 0; }
+.start-clock-tick::before {
+  content: '';
+  position: absolute;
+  inset-block-start: 6%;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  inline-size: .65cqw;
+  block-size: 6%;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: .46;
+}
+[data-face='clock-hybrid'] .start-clock-tick::before { inset-block-start: 2.5%; block-size: 3.5%; opacity: .86; }
+.start-clock-numeral {
+  display: grid;
+  justify-items: center;
+  align-items: start;
+  padding-block-start: 6%;
+  font: 710 6.8cqw/1 var(--display);
+}
+.start-clock-arm { rotate: var(--clock-angle); }
+.start-clock-arm i {
+  position: absolute;
+  inset-inline-start: 50%;
+  inset-block-end: 50%;
+  translate: -50% 0;
+  block-size: 39%;
+  inline-size: 1.6cqw;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 .35cqw .9cqw #16203859;
+}
+.start-clock-arm[data-hand='hour'] i {
+  block-size: 29%;
+  inline-size: 3.2cqw;
+  background: linear-gradient(to bottom, #3c536fbd, #667a9292);
+}
+[data-finish='spotify'] .start-clock-arm[data-hand='hour'] i {
+  background: linear-gradient(var(--clock-accent), #637692a0);
+}
+[data-face='clock-roman'] .start-clock-arm[data-hand='hour'] i { background: #f8fbff; }
+[data-face='clock-roman'] .start-clock-arm[data-hand='minute'] i { background: #576882c2; }
+.start-clock-arm[data-hand='second'] i {
+  inset-block-end: 40%;
+  block-size: 53%;
+  inline-size: max(1px, .62cqw);
+  background: var(--clock-accent);
+  box-shadow: none;
+}
+.start-clock-pin {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  translate: -50% -50%;
+  inline-size: 7cqw;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #fcfdff;
+  box-shadow: 0 .7cqw 2.4cqw #212c4548;
+}
+[data-face='clock-hybrid'] .start-clock-pin::after {
+  content: '';
+  position: absolute;
+  inset: -78%;
+  border-radius: 50%;
+  background: #ffffff40;
+}
+[data-face='clock-roman'] .start-clock-pin { inline-size: 3.3cqw; background: var(--clock-accent); }
+.start-clock-readout {
+  position: absolute;
+  z-index: 1;
+  inset: 10% 9% auto auto;
+  display: grid;
+  font: 310 12cqw/.95 var(--display);
+  text-align: end;
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+}
+.start-clock-readout b { font-weight: 750; }
+.start-clock-readout small { margin-block-start: .6cqw; font: 700 3.4cqw/1.15 var(--body); }
+.start-clock-seconds {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  translate: -50% -50%;
+  color: color-mix(in oklab, var(--clock-ink) 19%, transparent);
+  font: 660 27cqw/1 var(--display);
+  letter-spacing: -.045em;
+  font-variant-numeric: tabular-nums;
+}
+.start-clock-dial-date {
+  position: absolute;
+  z-index: 1;
+  inset: auto 6% 13% 6%;
+  display: flex;
+  justify-content: center;
+  gap: 1.5cqw;
+  font: 670 4.15cqw/1.25 var(--body);
+  text-align: center;
+  white-space: nowrap;
+}
+[data-face='clock-roman'] .start-clock-dial-date { inset-block-end: 24%; font-size: 3.9cqw; }
+.start-clock-segment-face {
+  position: absolute;
+  inset: 13% 12%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  gap: 10%;
+}
+.start-clock-segments { display: grid; grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 11%; }
+.start-clock-segment-pair { display: flex; justify-content: center; align-items: stretch; gap: 10%; min-block-size: 0; }
+.start-clock-digit { position: relative; block-size: 100%; aspect-ratio: .56; max-inline-size: 44%; }
+.start-clock-digit i { position: absolute; background: currentColor; opacity: .12; }
+.start-clock-digit i[data-lit='true'] { opacity: .94; }
+.start-clock-digit i:is([data-segment='a'], [data-segment='g'], [data-segment='d']) {
+  inset-inline: 9%;
+  block-size: 12%;
+  clip-path: polygon(10% 0, 90% 0, 100% 50%, 90% 100%, 10% 100%, 0 50%);
+}
+.start-clock-digit i[data-segment='a'] { inset-block-start: 0; }
+.start-clock-digit i[data-segment='g'] { inset-block-start: 44%; }
+.start-clock-digit i[data-segment='d'] { inset-block-end: 0; }
+.start-clock-digit i:is([data-segment='b'], [data-segment='c'], [data-segment='e'], [data-segment='f']) {
+  block-size: 42%;
+  inline-size: 18%;
+  clip-path: polygon(0 12%, 50% 0, 100% 12%, 100% 88%, 50% 100%, 0 88%);
+}
+.start-clock-digit i:is([data-segment='b'], [data-segment='c']) { inset-inline-end: 0; }
+.start-clock-digit i:is([data-segment='e'], [data-segment='f']) { inset-inline-start: 0; }
+.start-clock-digit i:is([data-segment='b'], [data-segment='f']) { inset-block-start: 7%; }
+.start-clock-digit i:is([data-segment='c'], [data-segment='e']) { inset-block-end: 7%; }
+.start-clock-rail {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4cqw;
+  writing-mode: vertical-rl;
+  rotate: 180deg;
+  white-space: nowrap;
+}
+.start-clock-rail strong { font: 640 7.1cqw/1 var(--display); text-transform: uppercase; }
+.start-clock-rail :is(small, span) { font: 720 3.5cqw/1 var(--body); }
+.start-clock-rail small { padding: 1.55cqw 1.2cqw; border-radius: 8px; background: #ffffff75; color: var(--clock-accent); }
+
+.start-widgets-scroll:not([data-grid]) > [data-start-clock] { inline-size: min(100%, 208px); aspect-ratio: 1; }
+.start-widgets-scroll:not([data-grid]) > [data-start-widget='clock'] { aspect-ratio: 2; }
+.start-widget[data-start-clock] .start-widget-content, .start-widget[data-start-clock] .start-clock { block-size: 100%; }
+.start-clock-previews {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  block-size: 100%;
+}
+.start-clock-previews .start-clock {
+  flex: 0 1 50%;
+  max-inline-size: calc((100% - 4px) / 2);
+  max-block-size: 100%;
+  backdrop-filter: none;
+}
+.start-clock-options {
+  position: fixed;
+  inset: 8px auto auto 8px;
+  margin: 0;
+  inline-size: min(217px, calc(100vw - 16px));
+  max-block-size: calc(100vh - 16px);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid #ffffff26;
+  border-radius: 13px;
+  background: color-mix(in oklab, var(--start-fill) 76%, #171c2a);
+  color: #f6f3ff;
+  box-shadow: 0 8px 22px #0a111961;
+}
+.start-clock-options:popover-open { display: grid; gap: 6px; }
+.start-clock-options > div { display: flex; gap: 4px; }
+.system-panel .start-clock-options button {
+  flex: 1;
+  min-block-size: 30px;
+  padding: 4px 5px;
+  font-size: 11px;
+  font-weight: 660;
+}
+.system-panel .start-clock-options button[aria-pressed='true'] {
+  color: #1c2131;
+  background: color-mix(in oklab, var(--system-panel-accent) 77%, #f8f5ff);
+}
+.system-panel .start-clock-options button[aria-disabled='true'] { opacity: .65; }
+.system-panel .start-clock-options .start-clock-date-option {
+  display: flex;
+  justify-content: space-between;
+  padding-inline: 8px;
+  color: inherit;
+  background: #ffffff0d;
+}
+.start-clock-date-option svg { color: var(--system-panel-accent); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .start-clock {
+    transition: --start-clock-first 700ms ease, --start-clock-second 700ms ease, --start-clock-third 700ms ease;
+  }
+  .start-clock[data-running] .start-clock-arm {
+    animation: start-clock-sweep var(--clock-cycle) linear var(--clock-start) infinite;
+  }
+  .start-clock[data-finish='spotify'][data-running]::before {
+    animation: start-clock-colors 19s ease-in-out infinite alternate paused;
+  }
+  .start-clock[data-finish='spotify'][data-drifting]::before { animation-play-state: running; }
+  .start-clock-digit i { transition: opacity 180ms ease-out; }
+  @keyframes start-clock-sweep { from { rotate: 0turn; } to { rotate: 1turn; } }
+  @keyframes start-clock-colors {
+    from { transform: translate3d(-4%, 1%, 0); }
+    to { transform: translate3d(4%, -4%, 0) scale(1.08); }
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .start-clock, .start-clock[data-finish='spotify'] { background: #e4eaf4; backdrop-filter: none; }
+}

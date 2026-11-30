@@ -3,7 +3,8 @@ import { AudioLines, Bell, Clock3, CloudSun, Folder, Image as ImageIcon, Music2,
 import { useEffect, useRef, useState } from 'react';
 import { DockAppIcon } from './AppIcon';
 import { demoApps, type DockApp } from './model';
-import { clockShowsDate, dockPopupAnchor, type ClockFormat, type WidgetItem, type WidgetKind } from './widgets';
+import { clockShowsDate, dockPopupAnchor, type WidgetItem, type WidgetKind } from './widgets';
+import { clockFormats as timeFormats } from './clockFormats';
 import { useHoverPopup } from './HoverPopup';
 import { isClockKind, isSpotifyKind, isStartWidget, isWeatherKind, widgetCatalog, type ClockKind } from './widgetCatalog';
 import { SystemWidget, SystemWidgetGlyph } from './SystemWidgets';
@@ -15,11 +16,6 @@ import { ImageWidgetFace } from './ImageWidget';
 import { CountdownWidget } from './CountdownTimer';
 import { FlipTile } from './FlipTile';
 
-const timeFormats = {
-  system: new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }),
-  '12h': new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h12' }),
-  '24h': new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
-} satisfies Record<ClockFormat, Intl.DateTimeFormat>;
 const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 const compactDate = new Intl.DateTimeFormat(undefined, { month: 'numeric', day: 'numeric' });

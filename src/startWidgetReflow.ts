@@ -1,7 +1,6 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 
-export function useStartWidgetReflow(expanded: boolean) {
-  const board = useRef<HTMLDivElement>(null);
+export function useStartWidgetReflow(expanded: boolean, board: RefObject<HTMLDivElement | null>) {
   const previous = useRef<Map<HTMLElement, DOMRect>>(undefined);
 
   function capture() {
@@ -62,7 +61,7 @@ export function useStartWidgetReflow(expanded: boolean) {
       for (const motion of animations) { motion.onfinish = null; motion.cancel(); }
       delete calendar.dataset.calendarMoving;
     };
-  }, [expanded]);
+  }, [expanded, board]);
 
-  return { board, capture };
+  return capture;
 }

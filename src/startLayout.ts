@@ -1,4 +1,11 @@
 import { useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent } from 'react';
+import type { ClockFormat } from './widgets';
+
+const startClockNames = { clock: 'Clock', 'clock-hybrid': 'Hybrid Clock', 'clock-segment': 'Segment Clock', 'clock-roman': 'Roman Clock' } as const;
+export type StartClockKind = keyof typeof startClockNames;
+export const isStartClock = (widget: StartWidgetKind): widget is StartClockKind => Object.hasOwn(startClockNames, widget);
+export interface StartClockStyle { finish: 'glass' | 'spotify'; format: ClockFormat; showDate: boolean }
+export const defaultStartClockStyle: StartClockStyle = { finish: 'glass', format: 'system', showDate: true };
 
 export const startWidgetNames = {
   calendar: 'Calendar',
@@ -8,6 +15,7 @@ export const startWidgetNames = {
   'quick-tasks': 'Quick Tasks',
   'countdown-timer': 'Countdown Timer',
   'app-folders': 'App folders',
+  ...startClockNames,
 } as const;
 
 export type StartWidgetKind = keyof typeof startWidgetNames;
@@ -41,7 +49,9 @@ export interface StartPreferences {
   widgetStack?: StartWidgetKind[];
   widgetGrid?: StartWidgetKind[];
   widgetSizes?: Partial<Record<StartWidgetKind, StartWidgetSize>>;
+  widgetSlots?: Partial<Record<StartGridColumns, StartWidgetSlots>>;
   spotifyArtworkStyle?: StartSpotifyArtworkStyle;
+  clockStyles?: Partial<Record<StartClockKind, StartClockStyle>>;
   appFolders?: StartAppFolder[];
   shortcuts?: StartShortcut[];
 }
@@ -50,6 +60,10 @@ export interface StartWidgetSize {
   columns: number;
   rows: number;
 }
+
+export type StartGridColumns = 2 | 4 | 8;
+export interface StartWidgetSlot { column: number; row: number }
+export type StartWidgetSlots = Partial<Record<StartWidgetKind, StartWidgetSlot>>;
 
 export interface StartPickerPlacement {
   side: 'right' | 'left' | 'top' | 'bottom';
@@ -64,8 +78,9 @@ export type StartLayoutEdit =
   | { type: 'move-widget'; widget: StartWidgetKind; anchor: StartWidgetKind; before: boolean }
   | { type: 'add-widget'; widget: StartWidgetKind; anchor?: StartWidgetKind; before?: boolean }
   | { type: 'remove-widget'; widget: StartWidgetKind }
-  | { type: 'resize-widget'; widget: StartWidgetKind; size: StartWidgetSize }
+  | { type: 'arrange-widget-grid'; columns: StartGridColumns; slots: StartWidgetSlots; resize?: { widget: StartWidgetKind; size: StartWidgetSize } }
   | { type: 'style-spotify-artwork'; style: StartSpotifyArtworkStyle }
+  | { type: 'style-clock'; widget: StartClockKind; style: StartClockStyle }
   | { type: 'create-folder'; name: string }
   | { type: 'rename-folder'; folderId: string; name: string }
   | { type: 'style-folder'; folderId: string; design?: StartFolderDesign; color?: StartFolderColor }

@@ -1,34 +1,37 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useWidgetContent, writeWidgetContent } from '../widgetContent';
-import type { CalendarItem, OutlookCalendarSettings } from './model';
+import type { CalendarFeedSettings, CalendarSource, ImportedCalendarItem } from './model';
 
-type Feed = { url: string; loadedAt: number; events: (year: number) => CalendarItem[] };
+type Feed = { url: string; loadedAt: number; events: (year: number) => ImportedCalendarItem[] };
+type Cache = { current?: Feed; request?: { url: string; promise: Promise<Feed> } };
 const refreshInterval = 5 * 60_000;
-const disconnected: OutlookCalendarSettings = { url: '', visible: false };
-const noEvents: CalendarItem[] = [];
-let cache: Feed | undefined;
-let request: { url: string; promise: Promise<Feed> } | undefined;
+const disconnected: CalendarFeedSettings = { url: '', visible: false };
+const noEvents: ImportedCalendarItem[] = [];
+const caches: Record<CalendarSource, Cache> = { outlook: {}, google: {} };
 
-function fetchFeed(url: string, force: boolean) {
-  if (!force && cache?.url === url && Date.now() - cache.loadedAt < refreshInterval) return Promise.resolve(cache);
-  if (request?.url === url) return request.promise;
-  const promise = Promise.all([invoke<string>('fetch_outlook_calendar', { address: url }), import('./outlookFeed')])
-    .then(([text, parser]) => ({ url, loadedAt: Date.now(), events: parser.readOutlookFeed(text) }));
+function fetchFeed(source: CalendarSource, url: string, force: boolean) {
+  const cache = caches[source];
+  if (!force && cache.current?.url === url && Date.now() - cache.current.loadedAt < refreshInterval) return Promise.resolve(cache.current);
+  if (cache.request?.url === url) return cache.request.promise;
+  const promise = Promise.all([invoke<string>(`fetch_${source}_calendar`, { address: url }), import('./calendarFeed')])
+    .then(([text, parser]) => ({ url, loadedAt: Date.now(), events: parser.readCalendarFeed(text, source) }));
   const pending = { url, promise };
-  request = pending;
+  cache.request = pending;
   void promise.then((feed) => {
-    if (request === pending) { cache = feed; request = undefined; }
-  }, () => { if (request === pending) request = undefined; });
+    if (cache.request === pending) { cache.current = feed; cache.request = undefined; }
+  }, () => { if (cache.request === pending) cache.request = undefined; });
   return promise;
 }
 
-export function useOutlookCalendar(enabled: boolean) {
+export function useCalendarFeed(source: CalendarSource, enabled: boolean) {
+  const kind = `${source}-calendar` as const;
   const [settingsError, setSettingsError] = useState(false);
+  const [visibilityError, setVisibilityError] = useState(false);
   const reportSettingsError = useCallback(() => setSettingsError(true), []);
-  const { value, loading, setValue, retry } = useWidgetContent('outlook-calendar', reportSettingsError, enabled);
+  const { value, loading, setValue, retry } = useWidgetContent(kind, reportSettingsError, enabled);
   const settings = value ?? disconnected;
-  const [feed, setFeed] = useState(() => cache);
+  const [feed, setFeed] = useState(() => caches[source].current);
   const [refreshing, setRefreshing] = useState(false);
   const [failedUrl, setFailedUrl] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -46,7 +49,7 @@ export function useOutlookCalendar(enabled: boolean) {
     async function refresh(force: boolean) {
       setRefreshing(true);
       try {
-        const next = await fetchFeed(url, force);
+        const next = await fetchFeed(source, url, force);
         if (active) { setFeed(next); setFailedUrl(undefined); }
       } catch {
         if (active) setFailedUrl(url);
@@ -58,11 +61,11 @@ export function useOutlookCalendar(enabled: boolean) {
     forceRefresh.current = false;
     const timer = window.setInterval(() => void refresh(false), refreshInterval);
     return () => { active = false; window.clearInterval(timer); };
-  }, [enabled, settings.url, settings.visible, refreshCount]);
+  }, [source, enabled, settings.url, settings.visible, refreshCount]);
 
   const eventsForYear = useMemo(() => {
     if (!enabled || !settings.visible || !feed || feed.url !== settings.url) return () => noEvents;
-    const byYear = new Map<number, CalendarItem[]>();
+    const byYear = new Map<number, ImportedCalendarItem[]>();
     return (year: number) => {
       const cached = byYear.get(year);
       if (cached) return cached;
@@ -73,20 +76,20 @@ export function useOutlookCalendar(enabled: boolean) {
     };
   }, [enabled, settings.visible, settings.url, feed]);
 
-  async function save(next: OutlookCalendarSettings, connect = false) {
+  async function save(next: CalendarFeedSettings, connect = false) {
     if (!value || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     try {
-      const incoming = connect ? await fetchFeed(next.url, true) : undefined;
-      await writeWidgetContent('outlook-calendar', next);
+      const incoming = connect ? await fetchFeed(source, next.url, true) : undefined;
+      await writeWidgetContent(kind, next);
       if (incoming) setFeed(incoming);
       if (!next.url) {
-        cache = undefined;
-        request = undefined;
+        caches[source] = {};
         setFeed(undefined);
       }
       setFailedUrl(undefined);
+      setVisibilityError(false);
       setValue(next);
     } finally {
       savingRef.current = false;
@@ -95,10 +98,16 @@ export function useOutlookCalendar(enabled: boolean) {
   }
 
   return {
-    settings, eventsForYear, refreshing, saving, loading, settingsError,
+    settings, eventsForYear, refreshing, saving, loading, settingsError, visibilityError,
     feedError: !!settings.url && failedUrl === settings.url,
     save,
+    toggleVisible() {
+      setVisibilityError(false);
+      void save({ ...settings, visible: !settings.visible }).catch(() => setVisibilityError(true));
+    },
     refresh() { forceRefresh.current = true; setRefreshCount(count => count + 1); },
     retrySettings() { setSettingsError(false); retry(); },
   };
 }
+
+export type CalendarFeed = ReturnType<typeof useCalendarFeed>;

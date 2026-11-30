@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
-import type { CalendarSchedule, OutlookCalendarSettings } from './startCalendar/model';
+import type { CalendarFeedSettings, CalendarSchedule } from './startCalendar/model';
 
 export interface AgendaEvent {
   id: string;
@@ -31,7 +31,8 @@ interface WidgetDocuments {
   'quick-note': string;
   agenda: AgendaEvent[];
   'calendar-events': CalendarSchedule;
-  'outlook-calendar': OutlookCalendarSettings;
+  'outlook-calendar': CalendarFeedSettings;
+  'google-calendar': CalendarFeedSettings;
   'quick-tasks': QuickTask[];
   'color-picker': string[];
   weather: WeatherPreferences;

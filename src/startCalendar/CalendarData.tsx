@@ -1,14 +1,15 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAgendaTime, useWidgetContent, writeWidgetContent } from '../widgetContent';
 import type { CalendarItem, CalendarSchedule } from './model';
-import { useOutlookCalendar } from './useOutlookCalendar';
+import { useCalendarFeed } from './useCalendarFeed';
 
 function useCalendarDataState(enabled: boolean) {
   const now = useAgendaTime(enabled);
   const [readFailed, setReadFailed] = useState(false);
   const reportFailure = useCallback(() => setReadFailed(true), []);
   const { value, setValue, loading, retry } = useWidgetContent('calendar-events', reportFailure, enabled);
-  const outlook = useOutlookCalendar(enabled);
+  const outlook = useCalendarFeed('outlook', enabled);
+  const google = useCalendarFeed('google', enabled);
   const writing = useRef(false);
   const local = useMemo(() => {
     if (!value) return [];
@@ -32,7 +33,7 @@ function useCalendarDataState(enabled: boolean) {
   }
 
   return {
-    now, local, value, loading, readFailed, outlook, storeSchedule,
+    now, local, value, loading, readFailed, feeds: { outlook, google }, storeSchedule,
     retry() { setReadFailed(false); retry(); },
   };
 }
@@ -50,6 +51,7 @@ export function useCalendarData() {
 }
 
 export function useCalendarItems(year: number) {
-  const { local, outlook: { eventsForYear } } = useCalendarData();
-  return useMemo(() => [...local, ...eventsForYear(year)], [local, eventsForYear, year]);
+  const { local, feeds: { outlook, google } } = useCalendarData();
+  return useMemo(() => [...local, ...outlook.eventsForYear(year), ...google.eventsForYear(year)],
+    [local, outlook.eventsForYear, google.eventsForYear, year]);
 }

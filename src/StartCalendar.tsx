@@ -1,9 +1,9 @@
 import { CalendarSync, ChevronLeft, ChevronRight, Minimize2, Plus } from 'lucide-react';
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useCalendarData, useCalendarItems } from './startCalendar/CalendarData';
-import { CalendarSources, EventEditor, OutlookEventDialog } from './startCalendar/CalendarDialogs';
+import { CalendarSources, CalendarSourceToggle, EventEditor, ImportedEventDialog } from './startCalendar/CalendarDialogs';
 import { CalendarMonth, CalendarWeek, CalendarYear } from './startCalendar/CalendarViews';
-import { addDays, dateAt, dateFromKey, dateKey, formatWeek, indexDays, monthLabel, monthName, stepPeriod,
+import { addDays, calendarSourceInfo, calendarSources, dateAt, dateFromKey, dateKey, formatWeek, indexDays, monthLabel, monthName, stepPeriod,
   views, visibleDays, weekday, type CalendarEvent, type CalendarItem, type CalendarLabel,
   type CalendarView } from './startCalendar/model';
 import './StartCalendar.css';
@@ -33,13 +33,12 @@ function previewItems(today: Date) {
 }
 
 export function StartCalendar({ specimen = false, onCollapse }: { specimen?: boolean; onCollapse?: () => void }) {
-  const { now, value, loading, readFailed, retry, outlook, storeSchedule } = useCalendarData();
+  const { now, value, loading, readFailed, retry, feeds, storeSchedule } = useCalendarData();
   const today = new Date(now);
   const todayKey = dateKey(today);
   const [view, setView] = useState<CalendarView>(() => specimen ? 'month' : savedView());
   const [cursor, setCursor] = useState(() => addDays(today, 0));
   const [overlay, setOverlay] = useState<Overlay>();
-  const [filterError, setFilterError] = useState(false);
   const [weekScroll, setWeekScroll] = useState(0);
   const cursorKey = dateKey(cursor);
   const page = useRef<HTMLDivElement>(null);
@@ -116,11 +115,8 @@ export function StartCalendar({ specimen = false, onCollapse }: { specimen?: boo
     }));
   }
 
-  function toggleOutlook() {
-    setFilterError(false);
-    void outlook.save({ ...outlook.settings, visible: !outlook.settings.visible }).catch(() => setFilterError(true));
-  }
-
+  const connected = calendarSources.filter(source => !!feeds[source].settings.url);
+  const sourceError = calendarSources.some(source => feeds[source].settingsError || feeds[source].feedError);
   const dayNavigation = { dates, activeDay: cursorKey, today: todayKey, index, onDay: pickDay, onDayKey: moveDate };
   return <section className="start-calendar-widget" data-specimen={specimen || undefined}
     data-expandable={!!onCollapse || undefined} aria-label="Calendar">
@@ -131,11 +127,11 @@ export function StartCalendar({ specimen = false, onCollapse }: { specimen?: boo
             onClick={() => changeView(mode)}>{views[mode]}</button>)}
         </div>
         <div className="calendar-toolbar-actions">
-          {outlook.settings.url && <button type="button" className="calendar-source-toggle" role="switch"
-            aria-label="Show Outlook events" title="Show Outlook events" aria-checked={outlook.settings.visible} disabled={outlook.saving}
-            onClick={toggleOutlook}><i aria-hidden="true" />Outlook</button>}
-          <button type="button" className="calendar-icon-button calendar-source-button" title="Outlook calendar" aria-label="Outlook calendar"
-            data-error={outlook.feedError || undefined} onClick={() => setOverlay({ type: 'sources' })}><CalendarSync size={16} aria-hidden="true" /></button>
+          {connected.length > 0 && <div className="calendar-source-toggles" role="group" aria-label="Imported calendars" data-count={connected.length}>
+            {connected.map(source => <CalendarSourceToggle key={source} source={source} feed={feeds[source]} inline />)}
+          </div>}
+          <button type="button" className="calendar-icon-button calendar-source-button" title="Calendar sources" aria-label="Calendar sources" aria-haspopup="dialog"
+            data-error={sourceError || undefined} onClick={() => setOverlay({ type: 'sources' })}><CalendarSync size={16} aria-hidden="true" /></button>
           <button type="button" className="calendar-primary calendar-add" disabled={!value} aria-label="New event" title="New event"
             onClick={() => createEvent(cursor, 9)}><Plus size={15} aria-hidden="true" /><span>New event</span></button>
           {onCollapse && <button type="button" className="calendar-icon-button" data-calendar-size-toggle
@@ -161,16 +157,18 @@ export function StartCalendar({ specimen = false, onCollapse }: { specimen?: boo
     </header>
     {readFailed && <div className="calendar-read-error" role="alert">Couldn’t load your events.
       <button type="button" onClick={retry}>Retry</button></div>}
-    {filterError && <p className="calendar-read-error" role="alert">Couldn’t update the Outlook filter.</p>}
+    {calendarSources.map(source => feeds[source].visibilityError && <p key={source} className="calendar-read-error" role="alert">
+      Couldn’t update visibility for {calendarSourceInfo[source].name}.
+    </p>)}
     <div className="calendar-page" key={view + periodKey} data-view={view} ref={page}>
       {view === 'month' ? <CalendarMonth {...dayNavigation} cursor={cursor} onItem={openEvent} specimen={specimen} />
         : view === 'week' ? <CalendarWeek {...dayNavigation} now={today} scrollRequest={weekScroll} ready={!loading && !!value} onItem={openEvent}
           onCreate={createEvent} onShowDay={useMonth} />
         : <CalendarYear cursor={cursor} today={todayKey} index={index} onMonth={useMonth} />}
     </div>
-    {overlay?.type === 'sources' && <CalendarSources outlook={outlook} onClose={closeOverlay} />}
-    {overlay?.type === 'event' && (overlay.item?.source === 'outlook'
-      ? <OutlookEventDialog event={overlay.item} onClose={closeOverlay} />
+    {overlay?.type === 'sources' && <CalendarSources feeds={feeds} onClose={closeOverlay} />}
+    {overlay?.type === 'event' && (overlay.item && overlay.item.source !== 'local'
+      ? <ImportedEventDialog event={overlay.item} onClose={closeOverlay} />
       : value && <EventEditor day={overlay.day} hour={overlay.hour} event={overlay.item} labels={value.labels}
         onSave={saveEvent} onSaveLabel={saveLabel} onClose={closeOverlay}
         onDelete={(id) => storeSchedule(schedule => ({ ...schedule, events: schedule.events.filter(item => item.id !== id) }))} />)}

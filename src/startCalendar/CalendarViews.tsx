@@ -1,6 +1,6 @@
 import { ArrowUpRight, Plus } from 'lucide-react';
 import { useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent } from 'react';
-import { addDays, clockKey, dateAt, dateKey, daysInMonth, formatMinute, fullDate, itemTime, monthLabel, scheduleDay,
+import { addDays, calendarSourceInfo, clockKey, dateAt, dateKey, daysInMonth, formatMinute, fullDate, itemTime, monthLabel, scheduleDay,
   shortDate, shortMonth, weekday, weekdayLabel, type CalendarItem, type DayIndex } from './model';
 
 const noItems: CalendarItem[] = [];
@@ -18,7 +18,7 @@ type DayNavigation = {
 
 type OpenItem = (item: CalendarItem) => void;
 const itemKey = (item: CalendarItem) => item.source + ':' + item.id;
-const eventLabel = (item: CalendarItem, time = itemTime(item)) => [item.title, time, item.label, item.source === 'outlook' ? 'Outlook' : '']
+const eventLabel = (item: CalendarItem, time = itemTime(item)) => [item.title, time, item.label, item.source !== 'local' ? calendarSourceInfo[item.source].name : '']
   .filter(Boolean).join(', ');
 
 function DateDots({ items }: { items: CalendarItem[] }) {
@@ -38,7 +38,7 @@ function DayAgenda({ date, items, onItem }: { date: Date; items: CalendarItem[];
           <span className="calendar-event-meta">
             <time>{itemTime(item)}</time>
             {item.label && <span>{item.label}</span>}
-            {item.source === 'outlook' && <span>Outlook</span>}
+            {item.source !== 'local' && <span>{calendarSourceInfo[item.source].shortName}</span>}
           </span>
         </button>
       </li>)}
@@ -144,7 +144,7 @@ export function CalendarWeek({ dates, activeDay, today, index, ready, now, scrol
           {timed.map(({ item, start, end, lane, lanes }) => {
             const time = itemTime(item);
             const label = eventLabel(item, time);
-            const tag = item.label || (item.source === 'outlook' ? 'Outlook' : '');
+            const tag = item.label || (item.source === 'local' ? '' : calendarSourceInfo[item.source].shortName);
             const rangeBreak = time.indexOf('–') + 1;
             return <button key={itemKey(item)} type="button" className="calendar-timed-event" data-color={item.color}
               data-short={end - start < 32 || undefined} aria-haspopup="dialog" title={label} aria-label={label}

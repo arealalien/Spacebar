@@ -263,7 +263,7 @@ impl Item {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum ClockFormat {
+pub(crate) enum ClockFormat {
     System,
     #[serde(rename = "12h")]
     TwelveHour,
