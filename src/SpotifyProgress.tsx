@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { desktop } from './model';
-import { spotify, type SpotifyTimeline } from './spotifyPlayback';
+import { spotify, subscribeSpotifyPeak, type SpotifyTimeline } from './spotifyPlayback';
 
 type RailGeometry = { width: number; center: number; depth: number; played: number };
 type RailLayout = (endY: number, slope: number) => void;
@@ -101,18 +101,13 @@ function ProgressRail({ active, fraction, curved, onRailLayout }: {
       if (!motion.matches) return;
       let lastFrame = performance.now();
       let frameTimer = 0;
-      let sampleTimer = 0;
-      let stopped = false;
       let averageDb: number | undefined;
       let levelVariation = .4;
       let targetAmplitude = defaultAmplitude;
       let targetSpeed = 1;
 
-      const sample = async () => {
-        const peak = await invoke<number | null>('spotify_output_peak').catch(() => null);
-        if (stopped) return;
-        const hasPeak = typeof peak === 'number' && Number.isFinite(peak);
-        if (hasPeak) {
+      const sample = (peak: number | null) => {
+        if (peak !== null) {
           const decibels = 20 * Math.log10(Math.max(.001, Math.min(1, peak)));
           const reference = averageDb ?? decibels;
           const change = decibels - reference;
@@ -120,8 +115,8 @@ function ProgressRail({ active, fraction, curved, onRailLayout }: {
           const range = Math.max(.28, levelVariation) * 2.2;
           const audible = Math.min(1, (decibels + 60) / 20);
           const intensity = audible * Math.min(1, Math.max(0, .45 + change / range));
-          averageDb = audible > 0 ? reference + change * .035 : undefined;
-          levelVariation = audible > 0 ? levelVariation + (Math.abs(change) - levelVariation) * .035 : .4;
+          averageDb = audible > 0 ? reference + change * .08 : undefined;
+          levelVariation = audible > 0 ? levelVariation + (Math.abs(change) - levelVariation) * .08 : .4;
           targetAmplitude = .75 + 4.25 * intensity;
           targetSpeed = .42 + 1.78 * intensity;
         } else {
@@ -130,7 +125,6 @@ function ProgressRail({ active, fraction, curved, onRailLayout }: {
           targetAmplitude = defaultAmplitude;
           targetSpeed = 1;
         }
-        sampleTimer = window.setTimeout(sample, hasPeak ? 32 : 240);
       };
 
       // Repaint the path in unfocused transparent Windows WebViews as well.
@@ -150,11 +144,10 @@ function ProgressRail({ active, fraction, curved, onRailLayout }: {
         frameTimer = window.setTimeout(draw, 16);
       };
       draw();
-      if (desktop) void sample();
+      const unsubscribe = desktop ? subscribeSpotifyPeak(sample) : undefined;
       stop = () => {
-        stopped = true;
+        unsubscribe?.();
         window.clearTimeout(frameTimer);
-        window.clearTimeout(sampleTimer);
       };
     };
     updateMotion();

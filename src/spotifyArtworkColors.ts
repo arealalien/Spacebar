@@ -7,25 +7,37 @@ export interface SpotifyArtworkColors {
 }
 
 let lastArtwork: { src: string; colors?: SpotifyArtworkColors } | undefined;
+let pendingArtwork: { src: string; reading: Promise<SpotifyArtworkColors | undefined> } | undefined;
+
+function readArtwork(src: string) {
+  if (lastArtwork?.src === src) return Promise.resolve(lastArtwork.colors);
+  if (pendingArtwork?.src === src) return pendingArtwork.reading;
+  const reading = new Promise<SpotifyArtworkColors | undefined>(resolve => {
+    const image = new Image();
+    image.onload = () => resolve(sampleSpotifyArtwork(image));
+    image.onerror = () => resolve(undefined);
+    image.src = src;
+  });
+  pendingArtwork = { src, reading };
+  void reading.then(colors => {
+    if (pendingArtwork?.reading !== reading) return;
+    lastArtwork = { src, colors };
+    pendingArtwork = undefined;
+  });
+  return reading;
+}
 
 export function useSpotifyArtworkColors(artwork?: string) {
   const [colors, setColors] = useState(() => lastArtwork?.src === artwork ? lastArtwork?.colors : undefined);
 
   useEffect(() => {
-    if (!artwork || lastArtwork?.src === artwork) {
-      setColors(artwork ? lastArtwork?.colors : undefined);
+    if (!artwork) {
+      setColors(undefined);
       return;
     }
-    const src = artwork;
-    const image = new Image();
-    function publish(next?: SpotifyArtworkColors) {
-      lastArtwork = { src, colors: next };
-      setColors(next);
-    }
-    image.onload = () => publish(sampleSpotifyArtwork(image));
-    image.onerror = () => publish();
-    image.src = src;
-    return () => { image.onload = image.onerror = null; };
+    let active = true;
+    void readArtwork(artwork).then(next => { if (active) setColors(next); });
+    return () => { active = false; };
   }, [artwork]);
 
   if (!artwork) return;

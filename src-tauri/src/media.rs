@@ -3,10 +3,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::sync_channel,
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use windows::{
+    core::{Error, RuntimeType, HRESULT},
+    Foundation::TypedEventHandler,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as ManagerApi,
@@ -17,11 +24,22 @@ use windows::{
         GlobalSystemMediaTransportControlsSessionTimelineProperties as Timeline,
     },
     Storage::Streams::DataReader,
-    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    Win32::{
+        Foundation::ERROR_TIMEOUT,
+        System::{
+            Com::{CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE},
+            WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        },
+    },
 };
+use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(1050);
+const MEDIA_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const METADATA_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+const MEDIA_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,7 +64,50 @@ pub struct Spotify {
 }
 
 #[derive(Default)]
-pub struct MediaState(Mutex<Option<(String, Option<String>)>>);
+pub struct MediaState {
+    spotify: Mutex<SpotifyReader>,
+    revision: AtomicU64,
+}
+
+#[derive(Default)]
+struct SpotifyReader {
+    session: Option<SpotifySession>,
+    manager: Option<ManagerApi>,
+    latest: Option<Snapshot>,
+    apartment: Option<MediaApartment>,
+}
+
+struct Snapshot {
+    revision: u64,
+    read_at: Instant,
+    result: Result<Spotify, String>,
+}
+
+impl Snapshot {
+    fn is_current(&self, revision: u64) -> bool {
+        let interval = if self.result.is_ok() {
+            SNAPSHOT_INTERVAL
+        } else {
+            MEDIA_RETRY_INTERVAL
+        };
+        self.revision == revision && self.read_at.elapsed() < interval
+    }
+}
+
+struct SpotifySession {
+    handle: Session,
+    metadata_changed: Arc<AtomicBool>,
+    token: Option<i64>,
+    metadata_next_check: Instant,
+    track: Option<Track>,
+}
+
+struct Track {
+    title: String,
+    artist: String,
+    album: String,
+    artwork: Option<String>,
+}
 
 #[derive(Clone)]
 pub(crate) struct MediaIdentity {
@@ -137,11 +198,43 @@ impl Drop for WinRt {
     }
 }
 
-fn spotify_session() -> windows::core::Result<Option<Session>> {
-    let manager = ManagerApi::RequestAsync()?.get()?;
+struct MediaApartment(CO_MTA_USAGE_COOKIE);
+
+// Windows allows the usage cookie to be released from a different thread.
+unsafe impl Send for MediaApartment {}
+
+impl Drop for MediaApartment {
+    fn drop(&mut self) {
+        let _ = unsafe { CoDecrementMTAUsage(self.0) };
+    }
+}
+
+fn wait_for_media<T: RuntimeType + 'static>(
+    operation: IAsyncOperation<T>,
+) -> windows::core::Result<T> {
+    if operation.Status()? == AsyncStatus::Started {
+        let (complete, wait) = sync_channel(1);
+        operation.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+            let _ = complete.try_send(());
+            Ok(())
+        }))?;
+        if wait.recv_timeout(MEDIA_OPERATION_TIMEOUT).is_err() {
+            let _ = operation.Cancel();
+            return Err(Error::new(
+                HRESULT::from_win32(ERROR_TIMEOUT.0),
+                "Windows media request timed out.",
+            ));
+        }
+    }
+    operation.GetResults()
+}
+
+fn spotify_session(manager: &ManagerApi) -> windows::core::Result<Option<Session>> {
     let sessions = manager.GetSessions()?;
     for index in 0..sessions.Size()? {
-        let session = sessions.GetAt(index)?;
+        let Ok(session) = sessions.GetAt(index) else {
+            continue;
+        };
         if session
             .SourceAppUserModelId()
             .is_ok_and(|source| source.to_string().to_ascii_lowercase().contains("spotify"))
@@ -153,20 +246,14 @@ fn spotify_session() -> windows::core::Result<Option<Session>> {
 }
 
 fn album_art(properties: &Properties) -> Option<String> {
-    let stream = properties
-        .Thumbnail()
-        .ok()?
-        .OpenReadAsync()
-        .ok()?
-        .get()
-        .ok()?;
+    let stream = wait_for_media(properties.Thumbnail().ok()?.OpenReadAsync().ok()?).ok()?;
     let length = stream.Size().ok()?.min(u32::MAX as u64) as u32;
     if length == 0 || length > 2 * 1024 * 1024 {
         return None;
     }
     let mime = stream.ContentType().ok()?.to_string();
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
-    let read = reader.LoadAsync(length).ok()?.get().ok()?;
+    let read = wait_for_media(reader.LoadAsync(length).ok()?).ok()?;
     let mut bytes = vec![0; read as usize];
     reader.ReadBytes(&mut bytes).ok()?;
     let mime = match mime.as_str() {
@@ -222,41 +309,147 @@ fn read_timeline(
     })
 }
 
-fn snapshot(media: &MediaState) -> windows::core::Result<Spotify> {
-    let _runtime = WinRt::enter()?;
-    let Some(session) = spotify_session()? else {
-        return Ok(Spotify::default());
-    };
-    let playback = session.GetPlaybackInfo()?;
-    let controls = playback.Controls()?;
-    let properties = session.TryGetMediaPropertiesAsync()?.get()?;
-    let title = properties.Title()?.to_string();
-    let artist = properties.Artist()?.to_string();
-    let key = format!(
-        "{}\0{title}\0{artist}\0{}",
-        session.SourceAppUserModelId()?,
-        properties.AlbumTitle()?
-    );
-    let artwork = media.0.lock().ok().and_then(|mut cache| {
-        if cache.as_ref().is_none_or(|(track, _)| track != &key) {
-            *cache = Some((key, album_art(&properties)));
+impl SpotifySession {
+    fn new(handle: Session) -> Self {
+        let metadata_changed = Arc::new(AtomicBool::new(true));
+        let changed = Arc::clone(&metadata_changed);
+        let token = handle
+            .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                changed.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .ok();
+        Self {
+            handle,
+            metadata_changed,
+            token,
+            metadata_next_check: Instant::now(),
+            track: None,
         }
-        cache.as_ref().and_then(|(_, art)| art.clone())
-    });
-    Ok(Spotify {
-        available: true,
-        title,
-        artist,
-        artwork,
-        buttons: PlaybackButtons::read(&playback, &controls)?,
-        timeline: read_timeline(&session, &playback, &controls),
-    })
+    }
+
+    fn refresh_track(&mut self, force: bool) {
+        let changed = self.metadata_changed.swap(false, Ordering::AcqRel);
+        if !force && !changed && Instant::now() < self.metadata_next_check {
+            return;
+        }
+        let track = (|| -> windows::core::Result<Track> {
+            let properties = wait_for_media(self.handle.TryGetMediaPropertiesAsync()?)?;
+            let title = properties.Title()?.to_string();
+            let artist = properties.Artist()?.to_string();
+            let album = properties.AlbumTitle()?.to_string();
+            let artwork = self
+                .track
+                .as_ref()
+                .filter(|track| {
+                    track.title == title && track.artist == artist && track.album == album
+                })
+                .and_then(|track| track.artwork.clone())
+                .or_else(|| album_art(&properties));
+            Ok(Track {
+                title,
+                artist,
+                album,
+                artwork,
+            })
+        })();
+        let interval = if track.is_ok() && self.token.is_some() {
+            METADATA_RECHECK_INTERVAL
+        } else {
+            MEDIA_RETRY_INTERVAL
+        };
+        self.metadata_next_check = Instant::now() + interval;
+        if let Ok(track) = track {
+            self.track = Some(track);
+        }
+    }
+}
+
+impl Drop for SpotifySession {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            let _ = self.handle.RemoveMediaPropertiesChanged(token);
+        }
+    }
+}
+
+impl SpotifyReader {
+    fn snapshot(&mut self, revision: u64) -> Result<Spotify, String> {
+        if let Some(snapshot) = self
+            .latest
+            .as_ref()
+            .filter(|snapshot| snapshot.is_current(revision))
+        {
+            return snapshot.result.clone();
+        }
+        let force = self
+            .latest
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.revision != revision);
+        let result = self.poll(force).map_err(|error| error.to_string());
+        self.latest = Some(Snapshot {
+            revision,
+            read_at: Instant::now(),
+            result: result.clone(),
+        });
+        result
+    }
+
+    fn poll(&mut self, force: bool) -> windows::core::Result<Spotify> {
+        let _runtime = WinRt::enter()?;
+        if self.apartment.is_none() {
+            // Keep the media manager and event registration alive between blocking tasks.
+            self.apartment = Some(MediaApartment(unsafe { CoIncrementMTAUsage()? }));
+        }
+        let result = self.read_windows(force);
+        if result.is_err() {
+            self.session = None;
+            self.manager = None;
+            self.apartment = None;
+        }
+        result
+    }
+
+    fn read_windows(&mut self, force: bool) -> windows::core::Result<Spotify> {
+        let manager = match self.manager.as_ref() {
+            Some(manager) => manager,
+            None => self
+                .manager
+                .insert(wait_for_media(ManagerApi::RequestAsync()?)?),
+        };
+        let Some(handle) = spotify_session(manager)? else {
+            self.session = None;
+            return Ok(Spotify::default());
+        };
+        let playback = handle.GetPlaybackInfo()?;
+        if playback.PlaybackStatus()? == Status::Closed {
+            self.session = None;
+            return Ok(Spotify::default());
+        }
+        let controls = playback.Controls()?;
+        let session = match self.session.as_mut() {
+            Some(session) if session.handle == handle => session,
+            _ => self.session.insert(SpotifySession::new(handle)),
+        };
+        session.refresh_track(force);
+        let track = session.track.as_ref();
+        Ok(Spotify {
+            available: true,
+            title: track.map(|track| track.title.clone()).unwrap_or_default(),
+            artist: track.map(|track| track.artist.clone()).unwrap_or_default(),
+            artwork: track.and_then(|track| track.artwork.clone()),
+            buttons: PlaybackButtons::read(&playback, &controls)?,
+            timeline: read_timeline(&session.handle, &playback, &controls),
+        })
+    }
 }
 
 #[tauri::command]
 pub async fn spotify_snapshot(app: AppHandle) -> Result<Spotify, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        snapshot(&app.state::<MediaState>()).map_err(|error| error.to_string())
+        let media = app.state::<MediaState>();
+        let mut spotify = media.spotify.lock().map_err(|error| error.to_string())?;
+        spotify.snapshot(media.revision.load(Ordering::Acquire))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -292,12 +485,13 @@ fn seek(session: &Session, position: f64) -> windows::core::Result<bool> {
         .start()
         .saturating_add(offset)
         .clamp(*range.start(), *range.end());
-    session.TryChangePlaybackPositionAsync(target)?.get()
+    wait_for_media(session.TryChangePlaybackPositionAsync(target)?)
 }
 
 fn control(action: Action, position: Option<f64>) -> windows::core::Result<bool> {
     let _runtime = WinRt::enter()?;
-    let Some(session) = spotify_session()? else {
+    let manager = wait_for_media(ManagerApi::RequestAsync()?)?;
+    let Some(session) = spotify_session(&manager)? else {
         return Ok(false);
     };
     apply_control(&session, action, position)
@@ -309,20 +503,20 @@ fn apply_control(
     position: Option<f64>,
 ) -> windows::core::Result<bool> {
     match action {
-        Action::Previous => session.TrySkipPreviousAsync()?.get(),
+        Action::Previous => wait_for_media(session.TrySkipPreviousAsync()?),
         Action::Toggle
             if session
                 .GetPlaybackInfo()?
                 .Controls()?
                 .IsPlayPauseToggleEnabled()? =>
         {
-            session.TryTogglePlayPauseAsync()?.get()
+            wait_for_media(session.TryTogglePlayPauseAsync()?)
         }
         Action::Toggle if session.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing => {
-            session.TryPauseAsync()?.get()
+            wait_for_media(session.TryPauseAsync()?)
         }
-        Action::Toggle => session.TryPlayAsync()?.get(),
-        Action::Next => session.TrySkipNextAsync()?.get(),
+        Action::Toggle => wait_for_media(session.TryPlayAsync()?),
+        Action::Next => wait_for_media(session.TrySkipNextAsync()?),
         Action::Seek => position.map_or(Ok(false), |position| seek(session, position)),
     }
 }
@@ -398,6 +592,9 @@ pub async fn spotify_control(
     .await
     .map_err(|error| error.to_string())??;
     if accepted {
+        app.state::<MediaState>()
+            .revision
+            .fetch_add(1, Ordering::Release);
         let _ = app.emit("spotify-changed", ());
         Ok(())
     } else {
@@ -420,6 +617,50 @@ pub fn open_spotify() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuses_recent_spotify_snapshots_and_retries_failures_less_often() {
+        let mut reader = SpotifyReader {
+            latest: Some(Snapshot {
+                revision: 1,
+                read_at: Instant::now(),
+                result: Ok(Spotify {
+                    title: "Shared track".into(),
+                    ..Spotify::default()
+                }),
+            }),
+            ..SpotifyReader::default()
+        };
+        assert_eq!(reader.snapshot(1).unwrap().title, "Shared track");
+        assert_eq!(reader.snapshot(1).unwrap().title, "Shared track");
+        let snapshot = reader.latest.as_mut().unwrap();
+        assert!(!snapshot.is_current(2));
+        snapshot.read_at -= SNAPSHOT_INTERVAL;
+        assert!(!snapshot.is_current(1));
+
+        snapshot.result = Err("Session disconnected".into());
+        assert!(snapshot.is_current(1));
+        assert_eq!(
+            reader.snapshot(1).err().as_deref(),
+            Some("Session disconnected")
+        );
+    }
+
+    #[test]
+    fn a_stalled_media_request_times_out() {
+        let _runtime = WinRt::enter().unwrap();
+        let (finish, release) = sync_channel(1);
+        let operation = IAsyncOperation::<u32>::spawn(move || {
+            let _ = release.recv_timeout(Duration::from_secs(10));
+            Ok(1)
+        });
+        let result = wait_for_media(operation);
+        let _ = finish.try_send(());
+        assert_eq!(
+            result.unwrap_err().code(),
+            HRESULT::from_win32(ERROR_TIMEOUT.0)
+        );
+    }
 
     #[test]
     fn matches_only_the_apps_packaged_id_or_its_executable_identity() {

@@ -19,8 +19,8 @@ use windows::{
     },
 };
 
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(32);
-const SESSION_REFRESH: Duration = Duration::from_millis(900);
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(80);
+const SESSION_REFRESH: Duration = Duration::from_millis(1800);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
