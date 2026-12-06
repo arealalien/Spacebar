@@ -190,6 +190,7 @@ fn dismiss(app: &AppHandle, mut strip: Strip) {
         }
     }
     let _ = app.emit_to("preview", "preview-layout", Option::<PreviewLayout>::None);
+    let _ = app.emit_to("dock", "dock-preview-dismissed", strip.layout.token);
 }
 
 pub fn close_all(app: &AppHandle) {
@@ -222,6 +223,35 @@ fn fit(size: SIZE, width: i32, height: i32) -> (i32, i32) {
         (size.cx as f64 * scale).round().max(1.0) as i32,
         (size.cy as f64 * scale).round().max(1.0) as i32,
     )
+}
+
+fn controls_height(card: RECT, scale: f64) -> i32 {
+    let px = |value: f64| (value * scale).round() as i32;
+    if card.right - card.left >= px(76.0) && card.bottom - card.top >= px(52.0) {
+        px(28.0)
+    } else {
+        0
+    }
+}
+
+fn thumbnail_bounds(card: RECT, source: SIZE, header: i32, controls: i32, scale: f64) -> RECT {
+    let width = card.right - card.left;
+    let height = card.bottom - card.top;
+    let content_height = height - header - controls;
+    let padding = ((7.0 * scale).round() as i32)
+        .min(width / 6)
+        .min(height / 8)
+        .min(content_height / 3);
+    let space = content_height - padding;
+    let (image_width, image_height) = fit(source, width - padding * 2, space);
+    let left = card.left + (width - image_width) / 2;
+    let top = card.top + header + (space - image_height) / 2;
+    RECT {
+        left,
+        top,
+        right: left + image_width,
+        bottom: top + image_height,
+    }
 }
 
 fn set_image(thumbnail: isize, destination: RECT, source: Option<RECT>, opacity: u8) -> bool {
@@ -300,27 +330,15 @@ struct PreviewGrid {
     gap: i32,
     width: i32,
     height: i32,
-    controls_height: i32,
 }
 
 impl PreviewGrid {
-    fn new(count: usize, space: RECT, scale: f64, has_playback: bool) -> Self {
+    fn new(count: usize, space: RECT, scale: f64) -> Self {
         let px = |value: f64| (value * scale).round() as i32;
-        let height = space.bottom - space.top;
-        let controls_height = if has_playback && height >= px(76.0) {
-            px(38.0)
-        } else {
-            0
-        };
-        let footer = if controls_height > 0 {
-            controls_height + px(8.0)
-        } else {
-            0
-        };
         let (columns, card_width, card_height, gap) = grid(
             count,
             space.right - space.left,
-            height - footer,
+            space.bottom - space.top,
             px(260.0),
             px(186.0),
             px(8.0),
@@ -333,8 +351,7 @@ impl PreviewGrid {
             card_height,
             gap,
             width: columns as i32 * (card_width + gap) - gap,
-            height: rows * (card_height + gap) - gap + footer,
-            controls_height,
+            height: rows * (card_height + gap) - gap,
         }
     }
 
@@ -362,9 +379,9 @@ pub fn show_window_previews(
     token: String,
     app_id: String,
     anchor: PopupAnchor,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if crate::desktop::dock_suppressed(&app) {
-        return Ok(());
+        return Ok(false);
     }
     let source = catalog.preview_source(&app_id)?;
     if source.windows.is_empty() {
@@ -445,7 +462,7 @@ pub fn show_window_previews(
     let _ = app.emit_to("preview", "preview-layout", &strip.layout);
     *state = Some(strip);
     previews.wake_watcher();
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -527,15 +544,10 @@ pub async fn preview_media(
         if strip.layout.playback == playback {
             return;
         }
-        let resize = strip.layout.playback.is_some() != playback.is_some();
-        let previous = strip.layout.playback;
+        let controls_changed = strip.layout.playback.is_some() != playback.is_some();
         strip.layout.playback = playback;
-        if resize {
-            if let Err(error) = surface(&handle, "preview").and_then(|hwnd| strip.relayout(hwnd)) {
-                strip.layout.playback = previous;
-                eprintln!("Couldn’t resize the preview for playback controls. {error}");
-                return;
-            }
+        if controls_changed {
+            strip.update_cards();
         }
         let _ = handle.emit_to("preview", "preview-layout", &strip.layout);
     })
@@ -753,12 +765,7 @@ fn show_peek(app: &AppHandle, strip: &mut Strip, index: usize) -> Option<isize> 
 impl Strip {
     fn relayout(&mut self, hwnd: HWND) -> Result<(), String> {
         let space = popup_space(self.area, self.anchor, self.edge, self.gap);
-        let grid = PreviewGrid::new(
-            self.thumbnails.len(),
-            space,
-            self.scale,
-            self.layout.playback.is_some(),
-        );
+        let grid = PreviewGrid::new(self.thumbnails.len(), space, self.scale);
         let bounds = popup_bounds(space, self.anchor, self.edge, grid.width, grid.height);
         if !position(hwnd, slide(bounds, self.edge, self.lift())) {
             return Err("Windows couldn’t position the preview panel.".into());
@@ -770,30 +777,34 @@ impl Strip {
             self.previous_bounds = Some(slide(self.bounds, self.edge, self.lift()));
         }
         self.bounds = bounds;
+        for (index, card) in self.thumbnails.iter_mut().enumerate() {
+            card.bounds = grid.card(index);
+        }
+        self.update_cards();
+        Ok(())
+    }
+
+    fn update_cards(&mut self) {
         let px = |value: f64| (value * self.scale).round() as i32;
         let logical = |value: i32| value as f64 / self.scale;
-        let header = px(27.0).min(grid.card_height / 2);
-        let padding = px(7.0).min(grid.card_width / 6).min(grid.card_height / 8);
         let opacity = (self.progress * 255.0).round() as u8;
-        self.layout.controls_height = logical(grid.controls_height);
+        // Playback belongs to the app. Keep one set of controls inside the first card.
+        let controls = self.thumbnails.first()
+            .filter(|_| self.layout.playback.is_some())
+            .map_or(0, |card| controls_height(card.bounds, self.scale));
+        self.layout.controls_height = logical(controls);
         self.layout.cards = self
             .thumbnails
             .iter_mut()
             .enumerate()
             .map(|(index, card)| {
-                let rect = grid.card(index);
-                card.bounds = rect;
+                let rect = card.bounds;
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                let controls = if index == 0 { controls } else { 0 };
+                let header = px(27.0).min(height / 2).min((height - controls - px(5.0)).max(0));
                 if let Some((thumbnail, size)) = card.image {
-                    let content_height = grid.card_height - header - padding;
-                    let (width, height) = fit(size, grid.card_width - padding * 2, content_height);
-                    let left = rect.left + (grid.card_width - width) / 2;
-                    let top = rect.top + header + (content_height - height) / 2;
-                    let image = RECT {
-                        left,
-                        top,
-                        right: left + width,
-                        bottom: top + height,
-                    };
+                    let image = thumbnail_bounds(rect, size, header, controls, self.scale);
                     if !set_image(thumbnail, image, None, opacity) {
                         unregister(thumbnail);
                         card.image = None;
@@ -804,14 +815,13 @@ impl Strip {
                     title: card.window.title.clone(),
                     left: logical(rect.left),
                     top: logical(rect.top),
-                    width: logical(grid.card_width),
-                    height: logical(grid.card_height),
+                    width: logical(width),
+                    height: logical(height),
                     header: logical(header),
                     image: card.image.is_some(),
                 }
             })
             .collect();
-        Ok(())
     }
 
     fn remove_closed_windows(&mut self, app: &AppHandle) {
@@ -831,6 +841,7 @@ impl Strip {
         if self.thumbnails.is_empty() {
             self.layout.cards.clear();
             self.layout.playback = None;
+            self.layout.controls_height = 0.0;
             self.exit(app);
             return;
         }
@@ -1036,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn remaining_previews_and_partial_rows_are_centered_with_playback_controls() {
+    fn remaining_previews_and_partial_rows_are_centered() {
         let space = RECT {
             left: 0,
             top: 0,
@@ -1049,16 +1060,30 @@ mod tests {
             right: 325,
             bottom: 560,
         };
-        let three = PreviewGrid::new(3, space, 1.0, true);
+        let three = PreviewGrid::new(3, space, 1.0);
         assert_eq!(three.columns, 2);
         assert_eq!(center(three.card(2)).x, three.width / 2);
-        assert!(three.card(2).bottom < three.height - three.controls_height);
-        let one = PreviewGrid::new(1, space, 1.0, true);
+        assert_eq!(three.card(2).bottom, three.height);
+        let one = PreviewGrid::new(1, space, 1.0);
         assert_eq!(one.card(0).left, 0);
         assert_eq!(one.card(0).right, one.width);
-        assert_eq!(one.controls_height, 38);
+        assert_eq!(one.height, one.card(0).bottom);
         let bounds = popup_bounds(space, anchor, DockEdge::Bottom, one.width, one.height);
         assert_eq!(center(bounds).x, center(anchor).x);
+    }
+
+    #[test]
+    fn compact_media_controls_fit_below_the_thumbnail_inside_a_scaled_preview() {
+        let scale = 1.75;
+        let space = RECT { left: 0, top: 0, right: 190, bottom: 100 };
+        let grid = PreviewGrid::new(1, space, scale);
+        let card = grid.card(0);
+        let controls = controls_height(card, scale);
+        assert_eq!(controls, 49);
+        assert_eq!(card.bottom, space.bottom);
+        let thumbnail = thumbnail_bounds(card, SIZE { cx: 400, cy: 900 }, 42, controls, scale);
+        assert!(thumbnail.bottom > thumbnail.top);
+        assert!(thumbnail.bottom <= card.bottom - controls);
     }
 
     #[test]

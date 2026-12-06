@@ -49,14 +49,16 @@ export function WindowPreview() {
   if (!layout) return null;
   return <div key={layout.token} className="native-preview-strip" data-spotify-style={spotifyStyle} data-open={layout.open} data-animated={layout.animated} aria-label="Open windows" inert={!layout.open}
     style={{ '--exit-opacity': layout.exitOpacity, '--dock-tint': tint } as CSSProperties}>
-    {layout.cards.map((card) => <button key={card.id} className="native-preview-card" aria-label={`Switch to ${card.title}`}
-      style={{ left: card.left, top: card.top, width: card.width, height: card.height }}
-      {...middleClick(() => void invoke('close_preview_window', { id: card.id, token: layout.token }).catch(console.error))}
-      onClick={() => void invoke('activate_preview_window', { id: card.id }).catch(console.error)}>
-      <span className="native-preview-title" style={{ height: card.header }}>{card.title}</span>
-      {!card.image && <span className="native-preview-fallback">Preview unavailable</span>}
-    </button>)}
-    {layout.playback && layout.controlsHeight > 0 && <PlaybackControls label="Media playback" className="native-preview-media" playback={layout.playback}
-      style={{ height: layout.controlsHeight }} onAction={(action) => invoke('preview_media', { token: layout.token, action })} />}
+    {layout.cards.map((card, index) => <div key={card.id} className="native-preview-card"
+      style={{ left: card.left, top: card.top, width: card.width, height: card.height }}>
+      <button type="button" className="native-preview-window" aria-label={`Switch to ${card.title}`}
+        {...middleClick(() => void invoke('close_preview_window', { id: card.id, token: layout.token }).catch(console.error))}
+        onClick={() => void invoke('activate_preview_window', { id: card.id }).catch(console.error)}>
+        <span className="native-preview-title" style={{ height: card.header }}>{card.title}</span>
+        {!card.image && <span className="native-preview-fallback">Preview unavailable</span>}
+      </button>
+      {index === 0 && layout.playback && layout.controlsHeight > 0 && <PlaybackControls label="Media playback" className="native-preview-media"
+        playback={layout.playback} style={{ height: layout.controlsHeight }} onAction={(action) => invoke('preview_media', { token: layout.token, action })} />}
+    </div>)}
   </div>;
 }

@@ -72,7 +72,10 @@ static SPACEBAR_START: AtomicBool = AtomicBool::new(false);
 static REPLACE_WINDOWS_START: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_REQUEST: Mutex<Option<KeyboardRequest>> = Mutex::new(None);
 static WINDOWS_CHORD: AtomicBool = AtomicBool::new(false);
+static HOOK_WINDOWS_DOWN: AtomicBool = AtomicBool::new(false);
 static SHELL_CHANGED: AtomicBool = AtomicBool::new(false);
+static RESYNC_KEYBOARD: AtomicBool = AtomicBool::new(false);
+static RESET_RAW_TAP: AtomicBool = AtomicBool::new(false);
 static REVEALED_WINDOWS: Mutex<Vec<WindowIdentity>> = Mutex::new(Vec::new());
 static INPUT_TARGET: Mutex<Option<(WindowIdentity, bool)>> = Mutex::new(None);
 
@@ -135,14 +138,12 @@ enum WinTap {
 fn windows_tap(
     enabled: bool,
     replacing: bool,
-    spacebar_open: bool,
     can_replay: impl FnOnce() -> Option<bool>,
 ) -> WinTap {
     if !enabled {
         WinTap::Native
-    } else if (replacing && spacebar_open) || can_replay().unwrap_or(replacing) {
-        // During focus changes the foreground's integrity level may be unknown.
-        // Replacement still owns bare Windows taps during that gap.
+    } else if replacing || can_replay() == Some(true) {
+        // In replacement mode, keep both transitions of a bare tap away from Explorer.
         WinTap::Captured
     } else {
         // Keep physical Windows shortcuts in apps where input replay is blocked.
@@ -234,7 +235,36 @@ thread_local! {
     static CONTROL_ESCAPE: Cell<bool> = const { Cell::new(false) };
     static MODIFIERS: Cell<Modifiers> = const { Cell::new(Modifiers(0)) };
     static HOOK_APP: RefCell<Option<AppHandle>> = const { RefCell::new(None) };
-    static RAW_CLOSE_TAP: Cell<Option<(usize, u16)>> = const { Cell::new(None) };
+    static RAW_WINDOWS_TAP: Cell<Option<(usize, u16)>> = const { Cell::new(None) };
+}
+
+pub(crate) fn resync_keyboard_after_resume() {
+    RESYNC_KEYBOARD.store(true, Ordering::Release);
+    RESET_RAW_TAP.store(true, Ordering::Release);
+}
+
+fn sync_held_keys(is_held: impl Fn(u16) -> bool) {
+    let mut modifiers = Modifiers::default();
+    for key in [
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LMENU,
+        VK_RMENU,
+    ] {
+        modifiers.observe(key, is_held(key));
+    }
+    MODIFIERS.set(modifiers);
+    let mut gesture = WindowsKey::default();
+    for key in [VK_LWIN, VK_RWIN] {
+        if is_held(key) {
+            gesture.observe(key, true, None);
+        }
+    }
+    HOOK_WINDOWS_DOWN.store(gesture.down != 0, Ordering::Release);
+    WINDOWS_KEY.set(gesture);
+    CONTROL_ESCAPE.set(false);
 }
 
 fn integrity_level(process: HANDLE) -> Option<u32> {
@@ -361,9 +391,13 @@ unsafe extern "system" fn receive_start_input(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_INPUT {
-        let start = system_panel::start_window();
-        let owns_focus = !start.is_null() && GetForegroundWindow() == start;
-        RAW_CLOSE_TAP.with(|tap| {
+        let foreground = GetForegroundWindow();
+        let owns_focus = WindowIdentity::read(foreground)
+            .is_some_and(|window| window.pid == std::process::id());
+        RAW_WINDOWS_TAP.with(|tap| {
+            if RESET_RAW_TAP.swap(false, Ordering::AcqRel) {
+                tap.set(None);
+            }
             if !replacing_windows_start() || (!owns_focus && tap.get().is_none()) {
                 tap.set(None);
                 return;
@@ -387,10 +421,10 @@ unsafe extern "system" fn receive_start_input(
                 return;
             }
             let down = matches!(keyboard.Message, WM_KEYDOWN | WM_SYSKEYDOWN);
-            if let Some((previous_start, held)) = tap.get() {
+            if let Some((target, held)) = tap.get() {
                 if key == held && !down {
                     tap.set(None);
-                    if owns_focus && start as usize == previous_start {
+                    if owns_focus && foreground as usize == target {
                         request_spacebar_start(false);
                     }
                 } else if key != held && down {
@@ -404,14 +438,14 @@ unsafe extern "system" fn receive_start_input(
                 return;
             }
             let held = GetAsyncKeyState(key as i32) < 0;
-            let hooked = WINDOWS_KEY.with(|state| state.get().down != 0);
+            let hooked = HOOK_WINDOWS_DOWN.load(Ordering::Acquire);
             let other_keys = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
                 .into_iter()
                 .any(|other| other != key && GetAsyncKeyState(other as i32) < 0);
             // A spare key cancels the native Start tap while the physical modifier is down.
             // Leave the modifier held so shortcuts such as Win+E still work normally.
             if held && !hooked && !other_keys && press_keys(&[WINDOWS_MENU_MASK_KEY]).is_ok() {
-                tap.set(Some((start as usize, key)));
+                tap.set(Some((foreground as usize, key)));
             }
         });
     }
@@ -491,6 +525,10 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
         if !down && !up {
             return CallNextHookEx(null_mut(), code, message, data);
         }
+        if RESYNC_KEYBOARD.swap(false, Ordering::AcqRel) {
+            // A release can occur on the lock screen without reaching the hook.
+            sync_held_keys(|key| GetAsyncKeyState(i32::from(key)) < 0);
+        }
         let windows_key = matches!(key, VK_LWIN | VK_RWIN);
         // Track the physical transitions here. Win32 updates its asynchronous key state after the hook.
         let modifiers = MODIFIERS.with(|state| {
@@ -520,7 +558,7 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
             if down
                 && !windows_key
                 && replacing_windows_start()
-                && (RAW_CLOSE_TAP.with(|tap| tap.take().is_some()) || gesture.down != 0)
+                && gesture.down != 0
             {
                 WINDOWS_CHORD.store(true, Ordering::Release);
                 wake_watcher();
@@ -529,13 +567,15 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
                 Some(windows_tap(
                     enabled,
                     replacing_windows_start(),
-                    !system_panel::start_window().is_null(),
                     can_replay_in_foreground,
                 ))
             } else {
                 None
             };
             let result = gesture.observe(key, down, tap);
+            if windows_key {
+                HOOK_WINDOWS_DOWN.store(gesture.down != 0, Ordering::Release);
+            }
             state.set(gesture);
             result
         });
@@ -696,27 +736,34 @@ mod tests {
     }
 
     #[test]
-    fn replacement_owns_the_close_even_when_replaying_input_is_unavailable() {
+    fn replacement_captures_the_tap_even_when_replaying_input_is_unavailable() {
         let mut key = WindowsKey::default();
-        let tap = windows_tap(true, true, true, || Some(false));
+        let tap = windows_tap(true, true, || Some(false));
         assert_eq!(tap, WinTap::Captured);
         assert_eq!(key.observe(VK_LWIN, true, Some(tap)), WinEvent::Consume);
         assert_eq!(key.observe(VK_LWIN, false, None), WinEvent::Tap(tap));
         assert_eq!(
-            windows_tap(true, false, true, || Some(false)),
+            windows_tap(true, false, || Some(false)),
             WinTap::Forwarded
         );
     }
 
     #[test]
     fn replacement_captures_taps_during_unresolved_foreground_changes() {
-        assert_eq!(windows_tap(true, true, false, || None), WinTap::Captured);
-        assert_eq!(
-            windows_tap(true, true, false, || Some(false)),
-            WinTap::Forwarded
-        );
-        assert_eq!(windows_tap(true, false, false, || None), WinTap::Forwarded);
-        assert_eq!(windows_tap(false, false, false, || None), WinTap::Native);
+        assert_eq!(windows_tap(true, true, || None), WinTap::Captured);
+        assert_eq!(windows_tap(true, false, || None), WinTap::Forwarded);
+        assert_eq!(windows_tap(false, false, || None), WinTap::Native);
+    }
+
+    #[test]
+    fn resuming_discards_windows_and_control_keys_released_while_locked() {
+        sync_held_keys(|key| matches!(key, VK_LWIN | VK_LCONTROL));
+        assert_ne!(WINDOWS_KEY.get().down, 0);
+        assert!(MODIFIERS.get().only_control());
+
+        sync_held_keys(|_| false);
+        assert_eq!(WINDOWS_KEY.get().down, 0);
+        assert!(MODIFIERS.get().none());
     }
 
     #[test]
@@ -806,6 +853,10 @@ mod tests {
         assert!(!state.expects_search_host(now, true, false));
         assert!(!state.expects_search_host(now, false, true));
         assert!(state.expects_search_host(now, true, true));
+        state.note_intent(ShortcutAction::Open, false, now);
+        assert!(state.expects_search_host(now, true, false));
+        assert!(!state.expects_search_host(now, false, false));
+        assert!(!state.expects_search_host(now + OPEN_TIMEOUT, true, false));
         state.spacebar_focus_lost_at = Some(now);
         assert!(state.expects_search_host(now, true, false));
         state.search_shortcut_until = Some(now + OPEN_TIMEOUT);
@@ -853,9 +904,9 @@ unsafe extern "system" fn start_window_changed(
 ) {
     let activates = event == EVENT_SYSTEM_FOREGROUND;
     if activates {
-        RAW_CLOSE_TAP.with(|tap| {
-            if let Some((start, key)) = tap.get() {
-                if start != GetForegroundWindow() as usize {
+        RAW_WINDOWS_TAP.with(|tap| {
+            if let Some((target, key)) = tap.get() {
+                if target != GetForegroundWindow() as usize {
                     tap.set(None);
                     if GetAsyncKeyState(key as i32) < 0 {
                         WINDOWS_CHORD.store(true, Ordering::Release);
@@ -892,37 +943,37 @@ unsafe extern "system" fn start_window_changed(
     }
 }
 
+unsafe fn dispatch_input_messages() {
+    let mut message = MSG::default();
+    while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+        DispatchMessageW(&message);
+    }
+}
+
 pub fn watch_keyboard(app: AppHandle) {
+    let keyboard_app = app.clone();
     thread::spawn(move || unsafe {
-        HOOK_APP.with(|handle| *handle.borrow_mut() = Some(app));
-        let mut modifiers = Modifiers::default();
-        for key in [
-            VK_LCONTROL,
-            VK_RCONTROL,
-            VK_LSHIFT,
-            VK_RSHIFT,
-            VK_LMENU,
-            VK_RMENU,
-        ] {
-            modifiers.observe(key, GetAsyncKeyState(key as i32) < 0);
-        }
-        MODIFIERS.with(|state| state.set(modifiers));
-        let mut key = WindowsKey::default();
-        for win in [VK_LWIN, VK_RWIN] {
-            if GetAsyncKeyState(win as i32) < 0 {
-                key.observe(win, true, None);
-            }
-        }
-        WINDOWS_KEY.with(|state| state.set(key));
+        HOOK_APP.with(|handle| *handle.borrow_mut() = Some(keyboard_app));
+        sync_held_keys(|key| GetAsyncKeyState(i32::from(key)) < 0);
         let module = GetModuleHandleW(null());
-        let input = register_start_input(module);
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(observe_windows_key), module, 0);
         if hook.is_null() {
             eprintln!(
                 "Couldn’t install the Start keyboard hook. {}",
                 std::io::Error::last_os_error()
             );
+            return;
         }
+        dispatch_input_messages();
+        UnhookWindowsHookEx(hook);
+        HOOK_WINDOWS_DOWN.store(false, Ordering::Release);
+    });
+
+    // Raw input can inject a menu-masking key. Keep it off the hook's message pump.
+    thread::spawn(move || unsafe {
+        HOOK_APP.with(|handle| *handle.borrow_mut() = Some(app));
+        let module = GetModuleHandleW(null());
+        let input = register_start_input(module);
         let start_events = [
             EVENT_SYSTEM_FOREGROUND,
             EVENT_OBJECT_SHOW,
@@ -939,16 +990,10 @@ pub fn watch_keyboard(app: AppHandle) {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         });
-        if hook.is_null() && input.is_null() && start_events.iter().all(|event| event.is_null()) {
+        if input.is_null() && start_events.iter().all(|event| event.is_null()) {
             return;
         }
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            DispatchMessageW(&message);
-        }
-        if !hook.is_null() {
-            UnhookWindowsHookEx(hook);
-        }
+        dispatch_input_messages();
         for event in start_events.into_iter().filter(|event| !event.is_null()) {
             UnhookWinEvent(event);
         }
@@ -1181,7 +1226,7 @@ impl Tracking {
         // Newer Windows builds can hand Start's foreground window to SearchHost.
         self.shortcut
             .as_ref()
-            .is_some_and(|shortcut| shortcut.waiting)
+            .is_some_and(|shortcut| shortcut.waiting || (replacing && shortcut.until > now))
             || self.dismissing.is_some()
             || (replacing
                 && (self.recent_native_dismissal(now) || self.closing_spacebar(now, spacebar_open)))
@@ -1411,7 +1456,8 @@ impl StartMenu {
         let native_start = state.native_panel(now, replacing, spacebar_open, revealed);
         let visible = native_start.is_some_and(|panel| panel.visible);
         if let Some(action) = immediate {
-            if native_start.is_none() {
+            // SearchHost can retain foreground focus with no visible panel to dismiss.
+            if native_start.is_none_or(|panel| panel.host == Host::Search && !panel.visible) {
                 return Some(action);
             }
             state.shortcut = Some(RecentShortcut::new(action, true, now));

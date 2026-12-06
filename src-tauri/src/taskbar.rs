@@ -1,17 +1,18 @@
 use crate::{
     dock_config::DockStore,
-    notifications::{self, BadgeSignal, Notifications},
+    notifications::{self, BadgeSignal, MessagingApp, Notifications},
     settings::NotificationBadges,
 };
 use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
+    path::Path,
     ptr::null_mut,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::{
     core::{w, Interface, PCWSTR},
     Win32::{
@@ -20,10 +21,14 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationElement6, TreeScope_Descendants,
-                UIA_ButtonControlTypeId,
+                AutomationElementMode_None, CUIAutomation, CUIAutomation8, IUIAutomation,
+                IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+                IUIAutomationElement6, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+                UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+                UIA_ControlTypePropertyId, UIA_FullDescriptionPropertyId, UIA_HelpTextPropertyId,
+                UIA_ItemStatusPropertyId, UIA_NamePropertyId,
             },
-            WindowsAndMessaging::FindWindowW,
+            WindowsAndMessaging::{FindWindowExW, FindWindowW},
         },
     },
 };
@@ -33,7 +38,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW},
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TaskbarButton {
     pub name: String,
     pub identity: String,
@@ -43,7 +48,7 @@ pub struct TaskbarButton {
 #[derive(Clone, Default)]
 pub struct TaskbarSnapshot {
     pub buttons: Vec<TaskbarButton>,
-    pub notifications: Notifications,
+    pub notifications: Arc<Notifications>,
     favorites: Arc<[u8]>,
 }
 
@@ -138,32 +143,81 @@ fn read_buttons(
     // Explorer's live task buttons carry names, application IDs, and screen coordinates.
     // Read them on a dedicated COM worker to avoid blocking the dock while Explorer is busy.
     unsafe {
-        let taskbar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())?;
-        if let Ok(entries) = read_surface(automation, taskbar, false, badges) {
-            if !entries.is_empty() {
-                return Ok(entries);
+        let cache = automation.CreateCacheRequest()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
+        for property in [
+            UIA_AutomationIdPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+        ] {
+            cache.AddProperty(property)?;
+        }
+        if badges {
+            for property in [
+                UIA_ItemStatusPropertyId,
+                UIA_FullDescriptionPropertyId,
+                UIA_HelpTextPropertyId,
+            ] {
+                let _ = cache.AddProperty(property);
             }
         }
-
-        let mut hosts: Vec<(HWND, bool)> = Vec::new();
-        EnumChildWindows(
-            taskbar.0,
-            Some(collect_task_hosts),
-            (&mut hosts as *mut Vec<(HWND, bool)>) as LPARAM,
-        );
-        for (host, legacy) in hosts {
-            if let Ok(entries) = read_surface(
-                automation,
-                windows::Win32::Foundation::HWND(host),
-                legacy,
-                badges,
-            ) {
-                if !entries.is_empty() {
-                    return Ok(entries);
+        let condition = automation.CreateTrueCondition()?;
+        let mut taskbars = vec![FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())?];
+        let mut previous = None;
+        while let Ok(hwnd) =
+            FindWindowExW(None, previous, w!("Shell_SecondaryTrayWnd"), PCWSTR::null())
+        {
+            taskbars.push(hwnd);
+            previous = Some(hwnd);
+        }
+        let mut buttons = Vec::new();
+        for taskbar in taskbars {
+            let mut hosts: Vec<(HWND, bool)> = Vec::new();
+            EnumChildWindows(
+                taskbar.0,
+                Some(collect_task_hosts),
+                (&mut hosts as *mut Vec<(HWND, bool)>) as LPARAM,
+            );
+            // A hidden taskbar can have an empty root while its XAML host still exposes buttons.
+            let surfaces = std::iter::once((taskbar.0, false)).chain(hosts);
+            for (hwnd, legacy) in surfaces {
+                if let Ok(entries) = read_surface(
+                    automation,
+                    windows::Win32::Foundation::HWND(hwnd),
+                    legacy,
+                    badges,
+                    &condition,
+                    &cache,
+                ) {
+                    let found = !entries.is_empty();
+                    merge_buttons(&mut buttons, entries);
+                    if found && !badges {
+                        break;
+                    }
                 }
             }
         }
-        Ok(Vec::new())
+        Ok(buttons)
+    }
+}
+
+fn merge_buttons(buttons: &mut Vec<TaskbarButton>, entries: Vec<TaskbarButton>) {
+    for entry in entries {
+        let matched = buttons.iter_mut().find(|button| {
+            button.identity == entry.identity
+                && (!entry.identity.is_empty() || button.name == entry.name)
+        });
+        if let Some(button) = matched {
+            button.notification = button
+                .notification
+                .into_iter()
+                .chain(entry.notification)
+                .max_by_key(|signal| signal.rank());
+        } else {
+            buttons.push(entry);
+        }
     }
 }
 
@@ -187,21 +241,23 @@ fn read_surface(
     hwnd: windows::Win32::Foundation::HWND,
     legacy: bool,
     badges: bool,
+    condition: &IUIAutomationCondition,
+    cache: &IUIAutomationCacheRequest,
 ) -> windows::core::Result<Vec<TaskbarButton>> {
     unsafe {
         let root = automation.ElementFromHandle(hwnd)?;
-        let elements = root.FindAll(TreeScope_Descendants, &automation.CreateTrueCondition()?)?;
+        let elements = root.FindAllBuildCache(TreeScope_Descendants, condition, cache)?;
         let mut entries = Vec::new();
         for index in 0..elements.Length()?.min(2048) {
             let Ok(element) = elements.GetElement(index) else {
                 continue;
             };
             let identity = element
-                .CurrentAutomationId()
+                .CachedAutomationId()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
             let class = element
-                .CurrentClassName()
+                .CachedClassName()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
             let identity = identity.trim();
@@ -210,49 +266,43 @@ fn read_surface(
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("appid:"));
             let legacy_button = legacy
                 && element
-                    .CurrentControlType()
+                    .CachedControlType()
                     .is_ok_and(|kind| kind == UIA_ButtonControlTypeId);
             if !app_id && !legacy_button && !class.to_ascii_lowercase().contains("tasklistbutton") {
                 continue;
             }
             let name = element
-                .CurrentName()
+                .CachedName()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
             if name.is_empty() && identity.is_empty() {
                 continue;
             }
-            let bounds = element.CurrentBoundingRectangle().unwrap_or_default();
-            let notification = if badges {
-                [
-                    element.CurrentItemStatus(),
+            let identity = if app_id {
+                identity[6..].trim().to_lowercase()
+            } else if identity.contains(['!', '\\']) {
+                identity.to_lowercase()
+            } else {
+                String::new()
+            };
+            let bounds = element.CachedBoundingRectangle().unwrap_or_default();
+            let notification = badges.then(|| {
+                let descriptions = [
+                    element.CachedHelpText(),
+                    element.CachedItemStatus(),
                     element
                         .cast::<IUIAutomationElement6>()
-                        .and_then(|element| element.CurrentFullDescription()),
-                    element.CurrentHelpText(),
-                ]
-                .into_iter()
-                .filter_map(Result::ok)
-                .find_map(|value| BadgeSignal::from_description(&value.to_string()))
-                .or_else(|| {
-                    // Some Explorer versions put the badge in the accessible button name.
-                    let (_, status) = name.split_once([',', '(', '–', '—'])?;
-                    BadgeSignal::from_description(status)
-                })
-            } else {
-                None
-            };
+                        .and_then(|element| element.CachedFullDescription()),
+                ];
+                button_notification(&identity, &name, &descriptions.map(|value| {
+                    value.unwrap_or_default().to_string()
+                }))
+            }).flatten();
             entries.push((
                 (bounds.right > bounds.left).then_some(bounds.left),
                 TaskbarButton {
                     name: name.to_lowercase(),
-                    identity: if app_id {
-                        identity[6..].trim().to_lowercase()
-                    } else if identity.contains(['!', '\\']) {
-                        identity.to_lowercase()
-                    } else {
-                        String::new()
-                    },
+                    identity,
                     notification,
                 },
             ));
@@ -260,13 +310,34 @@ fn read_surface(
         if entries.iter().all(|(x, _)| x.is_some()) {
             entries.sort_by_key(|(x, _)| *x);
         }
-        let mut seen = std::collections::HashSet::new();
-        Ok(entries
-            .into_iter()
-            .map(|(_, button)| button)
-            .filter(|button| button.identity.is_empty() || seen.insert(button.identity.clone()))
-            .collect())
+        Ok(entries.into_iter().map(|(_, button)| button).collect())
     }
+}
+
+fn button_notification(identity: &str, name: &str, descriptions: &[String]) -> Option<BadgeSignal> {
+    let app = MessagingApp::from_identity(identity).or_else(|| {
+        Path::new(identity)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(MessagingApp::from_executable)
+    });
+    if app.is_some_and(MessagingApp::is_discord) {
+        // Explorer exposes Discord's overlay description in HelpText. Use it before
+        // generic badge text, where a description such as "0 notifications" means clear.
+        if let Some(overlay) = descriptions
+            .iter()
+            .find_map(|description| BadgeSignal::from_discord_overlay(description))
+        {
+            return Some(overlay);
+        }
+    }
+    descriptions
+        .iter()
+        .map(String::as_str)
+        // Some Explorer versions put the badge in the accessible button name.
+        .chain(name.split_once([',', '(', '–', '—']).map(|(_, status)| status))
+        .filter_map(BadgeSignal::from_description)
+        .max_by_key(|signal| signal.rank())
 }
 
 pub fn watch(app: AppHandle) {
@@ -275,38 +346,60 @@ pub fn watch(app: AppHandle) {
             .ok()
             .ok()
             .and_then(|()| {
-                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
                     .ok()
             });
-        let mut badges_enabled_at = None;
+        if let Some(client) = automation
+            .as_ref()
+            .and_then(|automation| automation.cast::<IUIAutomation2>().ok())
+        {
+            let _ = client.SetConnectionTimeout(1000);
+            let _ = client.SetTransactionTimeout(1500);
+        }
+        let order = app.state::<TaskbarOrder>();
         loop {
             let badges =
                 app.state::<DockStore>().current().notification_badges != NotificationBadges::None;
             let notifications = if badges {
-                let since = *badges_enabled_at.get_or_insert_with(notifications::current_filetime);
-                notifications::read(since).unwrap_or_default()
+                notifications::read()
             } else {
-                badges_enabled_at = None;
-                Notifications::default()
+                Some(Notifications::default())
             };
+            if let Some(notifications) = notifications {
+                let mut changed = false;
+                if let Ok(mut snapshot) = order.0.lock() {
+                    if snapshot.notifications.as_ref() != &notifications {
+                        snapshot.notifications = notifications.into();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = app.emit("dock-apps-changed", ());
+                }
+            }
             let buttons = automation
                 .as_ref()
                 .and_then(|automation| read_buttons(automation, badges).ok())
                 .unwrap_or_default();
             let favorites = read_favorites();
-            let order = app.state::<TaskbarOrder>();
+            let mut changed = false;
             if let Ok(mut snapshot) = order.0.lock() {
-                snapshot.notifications = notifications;
                 if buttons.is_empty() {
                     for button in &mut snapshot.buttons {
-                        button.notification = None;
+                        changed |= button.notification.take().is_some();
                     }
-                } else {
+                } else if buttons != snapshot.buttons {
                     snapshot.buttons = buttons;
+                    changed = true;
                 }
-                if !favorites.is_empty() {
+                if !favorites.is_empty() && snapshot.favorites.as_ref() != favorites.as_slice() {
+                    changed = true;
                     snapshot.favorites = favorites.into();
                 }
+            }
+            if changed {
+                let _ = app.emit("dock-apps-changed", ());
             }
             thread::sleep(Duration::from_secs(2));
         }
@@ -364,6 +457,51 @@ impl TaskbarButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_discord_overlay_over_generic_taskbar_text() {
+        let identity = "com.squirrel.discord.discord";
+        let name = "Discord - 2 vinduer kjører festet";
+        let descriptions = ["0 notifications".into()];
+        assert_eq!(
+            button_notification(identity, name, &descriptions),
+            BadgeSignal::from_description("1 unread mention")
+        );
+        assert_eq!(
+            button_notification("other.app", "Other app", &descriptions),
+            Some(BadgeSignal::Clear)
+        );
+        assert_eq!(
+            button_notification(
+                identity,
+                "Discord, 3 unread messages",
+                &["No Notifications".into()],
+            ),
+            Some(BadgeSignal::Clear)
+        );
+    }
+
+    #[test]
+    fn keeps_badge_information_from_a_duplicate_taskbar_host() {
+        let mut buttons = vec![TaskbarButton {
+            name: "discord".into(),
+            identity: "com.squirrel.discord.discord".into(),
+            notification: None,
+        }];
+        let count = BadgeSignal::from_description("4 unread mentions");
+        let duplicate = TaskbarButton {
+            notification: count,
+            ..buttons[0].clone()
+        };
+        merge_buttons(&mut buttons, vec![duplicate]);
+        let duplicate = TaskbarButton {
+            notification: BadgeSignal::from_description("Unread messages"),
+            ..buttons[0].clone()
+        };
+        merge_buttons(&mut buttons, vec![duplicate]);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].notification, count);
+    }
 
     #[test]
     fn matches_application_identity_and_task_labels() {

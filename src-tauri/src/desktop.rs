@@ -3,6 +3,7 @@ use crate::{
     connectivity,
     countdown_timer::{self, CountdownStore},
     dock_config::{self, DockStore},
+    dock_session,
     dock_visibility::{self, ForegroundVisibility},
     image_editor_backdrop,
     media::{self, MediaState},
@@ -81,9 +82,19 @@ struct DockLayout {
     snow_headroom: i32,
 }
 
+#[derive(Clone, Copy)]
+struct DockMeasurements {
+    count: usize,
+    width: Option<f64>,
+    height: Option<f64>,
+    icon_size: Option<f64>,
+}
+
 #[derive(Default)]
 struct DockPlacement {
+    measurements: Option<DockMeasurements>,
     layout: Option<DockLayout>,
+    needs_reposition: bool,
     behind_start: bool,
     start_revealed: bool,
     expanded: bool,
@@ -410,6 +421,95 @@ mod placement_tests {
         assert_eq!(effects.left, layout.window.left - 108);
         assert_eq!(effects.width, layout.window.width + 216);
         assert_eq!(effects.top + effects.height, 728);
+    }
+
+    #[test]
+    fn unlock_repairs_dock_bounds_and_input_region_on_the_same_window() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Graphics::Gdi::GetWindowRgnBox;
+
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows::core::w!("STATIC").0,
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let _window = Window(hwnd);
+        dock_session::attach(hwnd).unwrap();
+        let layout = DockLayout {
+            edge: DockEdge::Bottom,
+            window: Bounds {
+                left: 100,
+                top: 80,
+                width: 300,
+                height: 150,
+            },
+            body: Bounds {
+                left: 120,
+                top: 170,
+                width: 260,
+                height: 60,
+            },
+            ..DockLayout::default()
+        };
+        let mut placement = DockPlacement::default();
+        position_dock_window(hwnd, &mut placement, layout, false).unwrap();
+        let mut original_region = RECT::default();
+        assert_ne!(unsafe { GetWindowRgnBox(hwnd, &mut original_region) }, 0);
+        placement.expanded = true;
+        apply_dock_region(hwnd, layout, true).unwrap();
+
+        unsafe {
+            SendMessageW(hwnd, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+            SendMessageW(hwnd, WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
+            assert_ne!(
+                SetWindowPos(hwnd, null_mut(), 180, 100, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER),
+                0
+            );
+            SendMessageW(hwnd, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize, 0);
+        }
+        assert!(dock_session::SESSION.paused());
+        assert!(!dock_session::SESSION.take_recovery());
+
+        unsafe { SendMessageW(hwnd, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize, 0) };
+        assert!(dock_session::SESSION.take_recovery());
+        placement.needs_reposition = true;
+        assert!(placement.layout == Some(layout));
+        position_dock_window(hwnd, &mut placement, layout, false).unwrap();
+
+        let mut bounds = RECT::default();
+        let mut region = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(hwnd, &mut bounds) }, 0);
+        assert_ne!(unsafe { GetWindowRgnBox(hwnd, &mut region) }, 0);
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (100, 80, 400, 230)
+        );
+        assert_eq!(
+            (region.left, region.top, region.right, region.bottom),
+            (original_region.left, original_region.top, original_region.right, original_region.bottom)
+        );
+        assert!(!placement.expanded);
+        assert!(!placement.needs_reposition);
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
     }
 
     #[test]
@@ -833,9 +933,14 @@ pub(crate) fn open_settings(app: AppHandle, widgets: Option<bool>) -> Result<(),
     let widgets = widgets.unwrap_or(false);
     state.widgets.store(widgets, Ordering::Relaxed);
     let _ = app.emit_to("settings", "settings-page", widgets);
+    show_or_create_settings(app)
+}
+
+fn show_or_create_settings(app: AppHandle) -> Result<(), String> {
     if let Some(settings) = app.get_webview_window("settings") {
         return show_settings(&app, &settings);
     }
+    let state = app.state::<SettingsWindow>();
     if !state.opening.swap(true, Ordering::AcqRel) {
         tauri::async_runtime::spawn_blocking(move || {
             let result = (|| {
@@ -863,17 +968,43 @@ fn quit_spacebar(app: AppHandle) {
 #[tauri::command]
 fn place_dock(
     app: AppHandle,
-    store: State<'_, DockStore>,
     placement: State<'_, Placement>,
     count: usize,
     layout_width: Option<f64>,
     layout_height: Option<f64>,
     layout_icon_size: Option<f64>,
 ) -> Result<(), String> {
-    let dock = window(&app, "dock")?;
+    placement
+        .0
+        .lock()
+        .map_err(|error| error.to_string())?
+        .measurements = Some(DockMeasurements {
+        count,
+        width: layout_width,
+        height: layout_height,
+        icon_size: layout_icon_size,
+    });
+    update_dock_placement(&app)
+}
+
+fn update_dock_placement(app: &AppHandle) -> Result<(), String> {
+    if dock_session::SESSION.paused() {
+        return Ok(());
+    }
+    let placement = app.state::<Placement>();
+    let measurements = placement.0.lock().map_err(|error| error.to_string())?.measurements;
+    let Some(DockMeasurements {
+        count,
+        width,
+        height,
+        icon_size,
+    }) = measurements else {
+        return Ok(());
+    };
+    let dock = window(app, "dock")?;
     let hwnd = handle(&dock)?;
     let monitor = monitor_info(POINT::default())?;
-    let settings = store.current();
+    let settings = app.state::<DockStore>().current();
     let replacement = app.state::<Replacement>();
     if !settings.replace_taskbar {
         replacement.update(false, false)?;
@@ -883,12 +1014,15 @@ fn place_dock(
     } else {
         monitor.rcWork
     };
+    if area.right <= area.left || area.bottom <= area.top {
+        return Err("Windows couldn’t report the monitor usable area.".into());
+    }
     let scale = dock
         .primary_monitor()
         .map_err(|error| error.to_string())?
         .map_or(1.0, |monitor| monitor.scale_factor());
     let px = |logical: f64| (logical * scale).round() as i32;
-    let size = layout_icon_size
+    let size = icon_size
         .filter(|value| value.is_finite())
         .map_or(settings.icon_size as f64, |value| value.clamp(12.0, 112.0));
     let per_app = size + settings.spacing as f64;
@@ -909,10 +1043,10 @@ fn place_dock(
                 0.0
             }
     };
-    let has_content = layout_width.map_or(count > 0 || !settings.hide_settings_icon, |width| {
+    let has_content = width.map_or(count > 0 || !settings.hide_settings_icon, |width| {
         width > 0.0
     });
-    let base_width = layout_width
+    let base_width = width
         .filter(|width| width.is_finite() && *width > 0.0)
         .unwrap_or(if has_content { legacy_width } else { 170.0 })
         .clamp(20.0, 32768.0);
@@ -942,7 +1076,7 @@ fn place_dock(
     } else {
         px(base_width).min(frame_length)
     };
-    let strip_height = layout_height
+    let strip_height = height
         .filter(|height| height.is_finite())
         .map_or(size + 7.0 + padding, |height| height.clamp(10.0, 260.0));
     let zoom = if settings.magnify { settings.zoom } else { 1.0 };
@@ -1036,10 +1170,29 @@ fn place_dock(
         snow_headroom,
     };
     let mut dock_placement = placement.0.lock().map_err(|error| error.to_string())?;
-    if dock_placement.layout == Some(new_layout) {
-        return replacement.update(settings.replace_taskbar && has_content, settings.auto_hide);
+    let repositioning = dock_placement.needs_reposition;
+    if repositioning || dock_placement.layout != Some(new_layout) {
+        let behind_start = dock_behind_start(app, new_layout, app.state::<StartMenu>().panel());
+        position_dock_window(hwnd, &mut dock_placement, new_layout, behind_start)?;
+        if repositioning || !has_content || dock_placement.suppressed {
+            hide_dock_now(app, hwnd, &mut dock_placement);
+        }
     }
-    let behind_start = dock_behind_start(&app, new_layout, app.state::<StartMenu>().panel());
+    if has_content && !settings.auto_hide {
+        set_revealed(app, hwnd, &mut dock_placement, true, settings.reveal_duration);
+    }
+    drop(dock_placement);
+    replacement.update(settings.replace_taskbar && has_content, settings.auto_hide)
+}
+
+fn position_dock_window(
+    hwnd: HWND,
+    state: &mut DockPlacement,
+    layout: DockLayout,
+    behind_start: bool,
+) -> Result<(), String> {
+    let repositioning = state.needs_reposition;
+    let flags = SWP_NOACTIVATE | if repositioning { SWP_FRAMECHANGED } else { 0 };
     let success = unsafe {
         SetWindowPos(
             hwnd,
@@ -1048,32 +1201,24 @@ fn place_dock(
             } else {
                 HWND_TOPMOST
             },
-            new_layout.window.left,
-            new_layout.window.top,
-            new_layout.window.width,
-            new_layout.window.height,
-            SWP_NOACTIVATE,
+            layout.window.left,
+            layout.window.top,
+            layout.window.width,
+            layout.window.height,
+            flags,
         )
     };
     if success == 0 {
         return Err("Windows couldn’t position the dock.".into());
     }
-    apply_dock_region(hwnd, new_layout, dock_placement.expanded)?;
-    dock_placement.layout = Some(new_layout);
-    dock_placement.behind_start = behind_start;
-    dock_placement.effects_position = None;
-    if !new_layout.has_content || dock_placement.suppressed {
-        hide_dock_now(&app, hwnd, &mut dock_placement);
-    } else if !settings.auto_hide {
-        set_revealed(
-            &app,
-            hwnd,
-            &mut dock_placement,
-            true,
-            settings.reveal_duration,
-        );
-    }
-    replacement.update(settings.replace_taskbar && has_content, settings.auto_hide)
+    let expanded = state.expanded && !repositioning;
+    apply_dock_region(hwnd, layout, expanded)?;
+    state.layout = Some(layout);
+    state.expanded = expanded;
+    state.needs_reposition = false;
+    state.behind_start = behind_start;
+    state.effects_position = None;
+    Ok(())
 }
 
 fn apply_dock_region(hwnd: HWND, layout: DockLayout, expanded: bool) -> Result<(), String> {
@@ -1262,7 +1407,11 @@ fn set_revealed(
     reveal: bool,
     duration: u32,
 ) {
-    if state.revealed == reveal || (reveal && state.suppressed) {
+    let changed = state.revealed != reveal;
+    if reveal && state.suppressed {
+        return;
+    }
+    if !changed && (!reveal || unsafe { IsWindowVisible(hwnd) } != 0) {
         return;
     }
     if reveal {
@@ -1281,7 +1430,9 @@ fn set_revealed(
         );
     }
     state.revealed = reveal;
-    let _ = app.emit_to("dock", "dock-revealed", reveal);
+    if changed {
+        let _ = app.emit_to("dock", "dock-revealed", reveal);
+    }
 }
 
 fn hide_dock_now(app: &AppHandle, hwnd: HWND, state: &mut DockPlacement) {
@@ -1307,24 +1458,33 @@ pub(crate) fn dock_suppressed(app: &AppHandle) -> bool {
         .is_ok_and(|state| state.suppressed)
 }
 
+#[tauri::command]
+fn read_dock_suppressed(app: AppHandle) -> bool {
+    dock_suppressed(&app)
+}
+
 fn set_dock_suppression(app: &AppHandle, suppress: bool) -> bool {
     let placement = app.state::<Placement>();
     let Ok(mut state) = placement.0.lock() else {
         return false;
     };
-    let was_suppressed = std::mem::replace(&mut state.suppressed, suppress);
-    if !suppress || was_suppressed {
+    if state.suppressed == suppress {
         return false;
     }
-    if let Ok(hwnd) = window(app, "dock").and_then(|dock| handle(&dock)) {
-        hide_dock_now(app, hwnd, &mut state);
-        if state.expanded
-            && state.layout.is_some_and(|layout| apply_dock_region(hwnd, layout, false).is_ok())
-        {
-            state.expanded = false;
+    state.suppressed = suppress;
+    if suppress {
+        if let Ok(hwnd) = window(app, "dock").and_then(|dock| handle(&dock)) {
+            hide_dock_now(app, hwnd, &mut state);
+            if state.expanded
+                && state.layout.is_some_and(|layout| apply_dock_region(hwnd, layout, false).is_ok())
+            {
+                state.expanded = false;
+            }
         }
     }
-    true
+    drop(state);
+    let _ = app.emit_to("dock", "dock-suppression-changed", suppress);
+    suppress
 }
 
 fn dismiss_dock_surfaces(app: &AppHandle, entering: bool) {
@@ -1345,6 +1505,17 @@ fn dismiss_dock_surfaces(app: &AppHandle, entering: bool) {
     }
     app.state::<WidgetDrag>()
         .track(app, POINT::default(), 0.0, 0.0, false, true);
+}
+
+fn recover_dock(app: &AppHandle) {
+    dismiss_dock_surfaces(app, true);
+    if let Ok(mut state) = app.state::<Placement>().0.lock() {
+        state.needs_reposition = true;
+    }
+    if let Err(error) = update_dock_placement(app) {
+        eprintln!("Couldn’t restore the dock after resuming. {error}");
+    }
+    let _ = app.emit("dock-apps-changed", ());
 }
 
 fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
@@ -1472,7 +1643,7 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
     }
 }
 
-fn track_popup_focus(app: &AppHandle, cursor: POINT) {
+fn track_popup_focus(app: &AppHandle, cursor: POINT, focus_changed: bool) {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_null() {
         return;
@@ -1502,7 +1673,16 @@ fn track_popup_focus(app: &AppHandle, cursor: POINT) {
             || (!context_focused && system.points_at_trigger(cursor, root)))
     {
         if system.start_active() {
-            app.state::<StartMenu>().note_spacebar_focus_loss();
+            let start = app.state::<StartMenu>();
+            if focus_changed
+                && foreground == unsafe { GetShellWindow() }
+                && start.native_start_transition()
+            {
+                // Explorer can take focus as the dismissed shell panel finishes closing.
+                let _ = system_panel::set_start_visible(app, true);
+                return;
+            }
+            start.note_spacebar_focus_loss();
         }
         system_panel::hide_system_panel(app.clone(), app.state());
     }
@@ -1525,10 +1705,21 @@ fn watch_pointer(app: AppHandle) {
         let queued = Arc::new(AtomicBool::new(false));
         let mut sampled_foreground = None;
         let mut sampled_suppression = false;
+        let mut sampled_pause = false;
         let mut visibility = ForegroundVisibility::default();
         let store = app.state::<DockStore>();
         loop {
-            let foreground = unsafe { GetForegroundWindow() };
+            let paused = dock_session::SESSION.paused();
+            let recovering = !paused && dock_session::SESSION.recovery_pending();
+            if recovering {
+                visibility = ForegroundVisibility::default();
+                sampled_foreground = None;
+            }
+            let foreground = if paused {
+                std::ptr::null_mut()
+            } else {
+                unsafe { GetForegroundWindow() }
+            };
             if !foreground.is_null() && Some(foreground) != dock {
                 previous.0.store(foreground as usize, Ordering::Relaxed);
             }
@@ -1539,40 +1730,55 @@ fn watch_pointer(app: AppHandle) {
                 || app.state::<PopupState>().menu_open();
             let dragging = app.state::<WidgetDrag>().active();
             let focus_changed = sampled_foreground != Some(foreground);
-            if focus_changed {
+            if !paused && focus_changed {
                 start_menu::sample_input_target(foreground);
             }
             let settings = store.current();
-            let suppressed = visibility.sample(foreground, &store, settings.hide_in_fullscreen);
-            let active = focus_changed
-                || sampled_suppression != suppressed
-                || popup_active
-                || (!suppressed && settings.auto_hide)
-                || app.state::<StartMenu>().tracking()
-                || preview_active
-                || widget_popup_active
-                || dragging
-                || app.state::<Placement>().0.lock().is_ok_and(|state| {
-                    !state.suppressed
-                        && (state.behind_start
-                            || state.start_revealed
-                            || state.hide_at.is_some()
-                            || state.layout.is_some_and(|layout| layout.has_content != state.revealed))
-                });
+            let suppressed =
+                paused || visibility.sample(foreground, &store, settings.hide_in_fullscreen);
+            let tracking = !paused
+                && (focus_changed
+                    || popup_active
+                    || (!suppressed && settings.auto_hide)
+                    || app.state::<StartMenu>().tracking()
+                    || preview_active
+                    || widget_popup_active
+                    || dragging
+                    || app.state::<Placement>().0.lock().is_ok_and(|state| {
+                        !state.suppressed
+                            && (state.behind_start
+                                || state.start_revealed
+                                || state.hide_at.is_some()
+                                || state.layout.is_some_and(|layout| layout.has_content != state.revealed))
+                    }));
+            let active = recovering || sampled_pause != paused || sampled_suppression != suppressed || tracking;
             if active && !queued.swap(true, Ordering::AcqRel) {
+                let entering_pause = paused && !sampled_pause;
+                sampled_pause = paused;
                 sampled_foreground = Some(foreground);
                 sampled_suppression = suppressed;
                 let handle = app.clone();
                 let outstanding = queued.clone();
                 if app
                     .run_on_main_thread(move || {
-                        let entering = set_dock_suppression(&handle, suppressed);
-                        if suppressed
-                            && (entering || popup_active || preview_active || widget_popup_active || dragging)
-                        {
-                            dismiss_dock_surfaces(&handle, entering);
+                        if dock_session::SESSION.paused() != paused {
+                            outstanding.store(false, Ordering::Release);
+                            return;
                         }
-                        if let Some(action) = handle.state::<StartMenu>().next_spacebar_action() {
+                        let entering = set_dock_suppression(&handle, suppressed);
+                        if recovering && dock_session::SESSION.take_recovery() {
+                            recover_dock(&handle);
+                        } else if entering_pause
+                            || (suppressed && (entering || popup_active || preview_active || widget_popup_active || dragging))
+                        {
+                            dismiss_dock_surfaces(&handle, entering || entering_pause);
+                        }
+                        if paused {
+                            outstanding.store(false, Ordering::Release);
+                            return;
+                        }
+                        let start_action = handle.state::<StartMenu>().next_spacebar_action();
+                        if let Some(action) = start_action {
                             let show = action == start_menu::ShortcutAction::Open;
                             if let Err(error) = system_panel::set_start_visible(&handle, show) {
                                 eprintln!("Couldn’t update Spacebar Start. {error}");
@@ -1580,8 +1786,11 @@ fn watch_pointer(app: AppHandle) {
                         }
                         let mut cursor = POINT::default();
                         if !suppressed && unsafe { GetCursorPos(&mut cursor) } != 0 {
-                            if focus_changed || popup_active {
-                                track_popup_focus(&handle, cursor);
+                            // Give a newly opened Start window time to take foreground focus.
+                            if (focus_changed || popup_active)
+                                && start_action != Some(start_menu::ShortcutAction::Open)
+                            {
+                                track_popup_focus(&handle, cursor, focus_changed);
                             }
                             let preview_open = handle.state::<Previews>().track(&handle, cursor);
                             let widget_popup_open =
@@ -1637,6 +1846,25 @@ fn set_dock_expanded(
 
 pub fn run(dock_only: bool) {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args
+                .get(1)
+                .is_some_and(|arg| arg == startup::DOCK_ONLY_ARGUMENT)
+            {
+                return;
+            }
+
+            // Queue the request on the event loop after Windows finishes delivering the launch message.
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Err(error) = show_or_create_settings(handle) {
+                        eprintln!("Couldn’t reopen Spacebar Settings. {error}");
+                    }
+                });
+            });
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::updates::Updates::default())
         .manage(TaskbarOrder::default())
@@ -1683,6 +1911,11 @@ pub fn run(dock_only: bool) {
                             FramelessWindow::NoActivate
                         };
                         suppress_frame(hwnd.0 as HWND, mode);
+                        if surface.label() == "dock" {
+                            if let Err(error) = dock_session::attach(hwnd.0 as HWND) {
+                                eprintln!("Couldn’t watch Windows session changes. {error}");
+                            }
+                        }
                     }
                 }
             }
@@ -1786,6 +2019,7 @@ pub fn run(dock_only: bool) {
             quit_spacebar,
             place_dock,
             read_dock_revealed,
+            read_dock_suppressed,
             set_dock_expanded,
             prepare_dock_effects,
             read_dock_effects,

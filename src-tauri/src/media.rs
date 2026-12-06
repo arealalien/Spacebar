@@ -111,21 +111,17 @@ struct Track {
 
 #[derive(Clone)]
 pub(crate) struct MediaIdentity {
-    pub(crate) model_id: Option<String>,
+    pub(crate) model_ids: Vec<String>,
     pub(crate) executable: Option<PathBuf>,
 }
 
 impl MediaIdentity {
     pub(crate) fn is_known(&self) -> bool {
-        self.model_id.is_some() || self.executable.is_some()
+        !self.model_ids.is_empty() || self.executable.is_some()
     }
 
     fn match_strength(&self, source: &str) -> Option<u8> {
-        if self
-            .model_id
-            .as_deref()
-            .is_some_and(|id| id.eq_ignore_ascii_case(source))
-        {
+        if self.model_ids.iter().any(|id| id.eq_ignore_ascii_case(source)) {
             return Some(2);
         }
         let executable = self.executable.as_deref()?;
@@ -524,7 +520,7 @@ fn apply_control(
 fn matching_session(
     identity: &MediaIdentity,
 ) -> windows::core::Result<Option<(Session, PlaybackButtons)>> {
-    let manager = ManagerApi::RequestAsync()?.get()?;
+    let manager = wait_for_media(ManagerApi::RequestAsync()?)?;
     let sessions = manager.GetSessions()?;
     let mut best = None;
     for index in 0..sessions.Size()? {
@@ -665,16 +661,19 @@ mod tests {
     #[test]
     fn matches_only_the_apps_packaged_id_or_its_executable_identity() {
         let desktop = MediaIdentity {
-            model_id: None,
+            model_ids: vec!["Player.Shortcut".into(), "Player.Window".into()],
             executable: Some(PathBuf::from(r"C:\Players\Spotify.exe")),
         };
         assert_eq!(desktop.match_strength(r"c:\players\SPOTIFY.exe"), Some(2));
         assert_eq!(desktop.match_strength("Spotify.exe"), Some(1));
         assert_eq!(desktop.match_strength("Spotify"), Some(1));
+        assert_eq!(desktop.match_strength("Player.Window"), Some(2));
+        assert_eq!(desktop.match_strength("Player.Shortcut"), Some(2));
+        assert_eq!(desktop.match_strength("Player.OtherWindow"), None);
         assert_eq!(desktop.match_strength(r"C:\Other\Spotify.exe"), None);
         assert_eq!(desktop.match_strength("OtherSpotify.exe"), None);
         let packaged = MediaIdentity {
-            model_id: Some("SpotifyAB.SpotifyMusic_example!Spotify".into()),
+            model_ids: vec!["SpotifyAB.SpotifyMusic_example!Spotify".into()],
             executable: None,
         };
         assert_eq!(

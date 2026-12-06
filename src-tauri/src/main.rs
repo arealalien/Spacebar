@@ -11,6 +11,8 @@ mod desktop;
 #[cfg(windows)]
 mod dock_config;
 #[cfg(windows)]
+mod dock_session;
+#[cfg(windows)]
 mod dock_visibility;
 #[cfg(windows)]
 mod image_editor_backdrop;

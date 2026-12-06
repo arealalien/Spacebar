@@ -1,7 +1,7 @@
 use crate::{
     dock_config::DockStore,
     media::MediaIdentity,
-    notifications::{current_filetime, AppNotification, MessagingApp, Notifications},
+    notifications::{current_filetime, AppNotification, BadgeSignal, MessagingApp, Notifications},
     settings::save_json,
     taskbar::{TaskbarOrder, TaskbarSnapshot},
 };
@@ -13,10 +13,10 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use windows::{
     core::{Interface, GUID, PCWSTR},
     Win32::{
@@ -58,7 +58,7 @@ use windows_sys::Win32::{
 pub(crate) const SETTINGS_APP_ID: &str = "spacebar:settings";
 const STEAM_CLIENT_MODEL_ID: &str = "valve.steam.client";
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct WindowInfo {
     pub(crate) id: String,
     pub(crate) title: String,
@@ -66,6 +66,8 @@ pub(crate) struct WindowInfo {
     pid: u32,
     #[serde(skip)]
     process_start: Option<u64>,
+    #[serde(skip)]
+    model_id: Option<String>,
 }
 
 impl WindowInfo {
@@ -171,11 +173,11 @@ impl AppWindowActions {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct DockApp {
     id: String,
     name: String,
-    icon: Option<String>,
+    icon: Option<Arc<str>>,
     windows: Vec<WindowInfo>,
     active: bool,
     pinned: bool,
@@ -195,10 +197,34 @@ pub struct DockApp {
 struct Catalog {
     pins: Vec<DockApp>,
     scanned_pins: Option<Instant>,
-    icons: HashMap<String, String>,
+    icons: HashMap<String, Arc<str>>,
     apps: Vec<DockApp>,
-    toast_seen_through: HashMap<MessagingApp, i64>,
+    revision: u32,
+    toast_seen_through: HashMap<String, i64>,
     preferences: PinPreferences,
+}
+
+#[derive(Serialize)]
+pub struct DockAppsSnapshot {
+    revision: u32,
+    apps: Vec<DockApp>,
+}
+
+impl Catalog {
+    fn update_apps(
+        &mut self,
+        apps: Vec<DockApp>,
+        known_revision: Option<u32>,
+    ) -> Option<DockAppsSnapshot> {
+        if self.apps != apps {
+            self.apps = apps;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        (known_revision != Some(self.revision)).then(|| DockAppsSnapshot {
+            revision: self.revision,
+            apps: self.apps.clone(),
+        })
+    }
 }
 
 pub struct AppCatalog(Mutex<Catalog>, PathBuf);
@@ -224,10 +250,21 @@ struct SavedPin {
 }
 
 impl DockApp {
-    fn messaging_app(&self) -> Option<MessagingApp> {
+    fn notification_ids(&self) -> impl Iterator<Item = &str> {
         self.model_id
             .as_deref()
-            .and_then(MessagingApp::from_identity)
+            .into_iter()
+            .chain(
+                self.windows
+                    .iter()
+                    .filter_map(|window| window.model_id.as_deref()),
+            )
+            .chain(std::iter::once(self.id.as_str()))
+    }
+
+    fn messaging_app(&self) -> Option<MessagingApp> {
+        self.notification_ids()
+            .find_map(MessagingApp::from_identity)
             .or_else(|| {
                 self.launch_path
                     .as_deref()
@@ -712,7 +749,7 @@ fn pinned_apps() -> Vec<DockApp> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                icon,
+                icon: icon.map(Arc::from),
                 windows: Vec::new(),
                 active: false,
                 pinned: true,
@@ -802,7 +839,7 @@ impl AppCatalog {
             .iter()
             .find(|app| app.id == app_id)
             .ok_or("This app is no longer in the dock.")?;
-        let windows = app
+        let windows: Vec<_> = app
             .windows
             .iter()
             .filter_map(|window| {
@@ -810,6 +847,12 @@ impl AppCatalog {
                 Some((window.clone(), hwnd))
             })
             .collect();
+        let mut model_ids: Vec<_> = app.model_id.iter().cloned().collect();
+        for id in windows.iter().filter_map(|(window, _)| window.model_id.as_ref()) {
+            if !model_ids.contains(id) {
+                model_ids.push(id.clone());
+            }
+        }
         let executable = app.launch_path.as_ref().filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
@@ -827,7 +870,7 @@ impl AppCatalog {
         Ok(PreviewSource {
             windows,
             media: MediaIdentity {
-                model_id: app.model_id.clone(),
+                model_ids,
                 executable: executable.cloned(),
             },
         })
@@ -848,7 +891,8 @@ impl AppCatalog {
         taskbar: &TaskbarSnapshot,
         settings: Option<HWND>,
         app_order: &[String],
-    ) -> Result<Vec<DockApp>, String> {
+        known_revision: Option<u32>,
+    ) -> Result<Option<DockAppsSnapshot>, String> {
         let _apartment = ShellApartment::enter();
         let mut catalog = self.0.lock().map_err(|error| error.to_string())?;
         if catalog
@@ -867,7 +911,11 @@ impl AppCatalog {
                 .icons
                 .get(&pin.id)
                 .cloned()
-                .or_else(|| resource_icon(&pin.path, 0).or_else(|| shell_icon(&pin.path)));
+                .or_else(|| {
+                    resource_icon(&pin.path, 0)
+                        .or_else(|| shell_icon(&pin.path))
+                        .map(Arc::from)
+                });
             if let Some(icon) = &icon {
                 catalog.icons.insert(pin.id.clone(), icon.clone());
             }
@@ -950,11 +998,13 @@ impl AppCatalog {
                         .get(&id)
                         .cloned()
                         .or_else(|| {
-                            path.filter(|_| !host).and_then(|path| {
-                                resource_icon(path, 0).or_else(|| shell_icon(path))
-                            })
-                        })
-                        .or_else(|| window_icon(hwnd));
+                            path.filter(|_| !host)
+                                .and_then(|path| {
+                                    resource_icon(path, 0).or_else(|| shell_icon(path))
+                                })
+                                .or_else(|| window_icon(hwnd))
+                                .map(Arc::from)
+                        });
                     if let Some(icon) = &icon {
                         catalog.icons.insert(id.clone(), icon.clone());
                     }
@@ -975,7 +1025,7 @@ impl AppCatalog {
                 });
             let app = &mut apps[index];
             if app.model_id.is_none() {
-                app.model_id = model_id;
+                app.model_id.clone_from(&model_id);
             }
             if let Some(path) = path.filter(|_| !host) {
                 app.launch_path = Some(path.to_path_buf());
@@ -985,6 +1035,7 @@ impl AppCatalog {
                 title,
                 pid,
                 process_start: *started,
+                model_id,
             };
             if hwnd == foreground {
                 app.windows.insert(0, window);
@@ -999,6 +1050,7 @@ impl AppCatalog {
                 title: "Spacebar Settings".into(),
                 pid: std::process::id(),
                 process_start: None,
+                model_id: None,
             };
             let own_id = env::current_exe().ok().map(|path| path_id(&path));
             let entry = own_id
@@ -1016,6 +1068,7 @@ impl AppCatalog {
                             "data:image/png;base64,{}",
                             STANDARD.encode(include_bytes!("../icons/icon.png"))
                         )
+                        .into()
                     })
                     .clone();
                 apps.push(DockApp {
@@ -1068,25 +1121,30 @@ impl AppCatalog {
             }
             (3, 0)
         });
-        if let Some(kind) = apps
-            .iter()
-            .find(|app| app.active)
-            .and_then(DockApp::messaging_app)
-        {
-            catalog.toast_seen_through.insert(kind, current_filetime());
+        if let Some(app) = apps.iter().find(|app| app.active) {
+            catalog
+                .toast_seen_through
+                .insert(app.id.clone(), current_filetime());
         }
         for app in &mut apps {
             let messaging_app = app.messaging_app();
-            let toast = messaging_app.filter(|_| !app.active).and_then(|kind| {
-                let seen_through = catalog
-                    .toast_seen_through
-                    .get(&kind)
-                    .copied()
-                    .unwrap_or_default();
-                taskbar.notifications.toast_badge(kind, seen_through)
-            });
-            app.notification =
-                notification_for_app(app, messaging_app, &taskbar.notifications).or(toast);
+            let badge = notification_for_app(app, messaging_app, &taskbar.notifications);
+            app.notification = match badge {
+                Some(signal) => signal.notification(),
+                None if !app.active => {
+                    let seen_through = catalog
+                        .toast_seen_through
+                        .get(&app.id)
+                        .copied()
+                        .unwrap_or_default();
+                    taskbar.notifications.toast_badge(
+                        app.notification_ids(),
+                        messaging_app,
+                        seen_through,
+                    )
+                }
+                None => None,
+            };
         }
         order_by_live_buttons(&mut apps, taskbar);
         order_by_saved_slots(&mut apps, app_order);
@@ -1100,8 +1158,10 @@ impl AppCatalog {
         catalog
             .icons
             .retain(|id, _| apps.iter().any(|app| &app.id == id));
-        catalog.apps = apps.clone();
-        Ok(apps)
+        catalog
+            .toast_seen_through
+            .retain(|id, _| apps.iter().any(|app| &app.id == id));
+        Ok(catalog.update_apps(apps, known_revision))
     }
 }
 
@@ -1128,10 +1188,8 @@ fn notification_for_app(
     app: &DockApp,
     messaging_app: Option<MessagingApp>,
     notifications: &Notifications,
-) -> Option<AppNotification> {
-    [app.model_id.as_deref(), Some(app.id.as_str())]
-        .into_iter()
-        .flatten()
+) -> Option<BadgeSignal> {
+    app.notification_ids()
         .find_map(|identity| notifications.badges.get(identity).copied())
         .or_else(|| messaging_app.and_then(|app| notifications.messaging_badge(app)))
 }
@@ -1142,7 +1200,7 @@ fn order_by_live_buttons(apps: &mut [DockApp], taskbar: &TaskbarSnapshot) {
         let messaging_app = MessagingApp::from_identity(&button.identity);
         for (app_index, app) in apps.iter().enumerate() {
             let score = if !button.identity.is_empty()
-                && app.model_id.as_deref() == Some(button.identity.as_str())
+                && app.notification_ids().any(|identity| identity == button.identity)
             {
                 9000
             } else if messaging_app.is_some() && app.messaging_app() == messaging_app {
@@ -1167,15 +1225,12 @@ fn order_by_live_buttons(apps: &mut [DockApp], taskbar: &TaskbarSnapshot) {
         if !used_buttons.contains(&button) && used_apps.insert(app) {
             used_buttons.insert(button);
             let task = &taskbar.buttons[button];
-            apps[app].notification = match task.notification {
-                Some(signal) => signal.notification(),
-                None => taskbar
-                    .notifications
-                    .badges
-                    .get(&task.identity)
-                    .copied()
-                    .or(apps[app].notification),
-            };
+            let signal = task.notification.or_else(|| {
+                taskbar.notifications.badges.get(&task.identity).copied()
+            });
+            if let Some(signal) = signal {
+                apps[app].notification = signal.notification();
+            }
             assigned.push((button, app));
         }
     }
@@ -1191,6 +1246,54 @@ fn order_by_live_buttons(apps: &mut [DockApp], taskbar: &TaskbarSnapshot) {
         positions.insert(apps[app].id.clone(), slot);
     }
     apps.sort_by_cached_key(|app| positions[&app.id]);
+}
+
+#[cfg(test)]
+#[test]
+fn sends_dock_app_snapshots_only_for_new_revisions() {
+    let mut catalog = Catalog::default();
+    let initial = catalog.update_apps(Vec::new(), None).unwrap();
+    assert!(initial.apps.is_empty());
+    assert!(catalog
+        .update_apps(Vec::new(), Some(initial.revision))
+        .is_none());
+
+    let mut app = DockApp {
+        id: "editor".into(),
+        name: "Editor".into(),
+        icon: Some("data:image/png;base64,icon".into()),
+        windows: vec![WindowInfo {
+            id: "1".into(),
+            title: "Untitled".into(),
+            pid: 42,
+            process_start: None,
+            model_id: None,
+        }],
+        active: true,
+        pinned: false,
+        notification: None,
+        launch_path: None,
+        shortcut: None,
+        model_id: None,
+        shortcut_exe: None,
+    };
+    let opened = catalog
+        .update_apps(vec![app.clone()], Some(initial.revision))
+        .unwrap();
+    assert!(catalog
+        .update_apps(vec![app.clone()], Some(opened.revision))
+        .is_none());
+    assert_eq!(
+        catalog.update_apps(vec![app.clone()], None).unwrap().revision,
+        opened.revision
+    );
+
+    app.windows[0].title = "Draft".into();
+    let renamed = catalog
+        .update_apps(vec![app], Some(opened.revision))
+        .unwrap();
+    assert_eq!(renamed.apps[0].windows[0].title, "Draft");
+    assert_ne!(renamed.revision, opened.revision);
 }
 
 #[cfg(test)]
@@ -1271,10 +1374,24 @@ fn live_taskbar_order_takes_priority_over_saved_pin_positions() {
         apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>(),
         ["editor", "local", "browser"]
     );
+
+    for description in ["8 unread messages", "3 unread messages", "No new messages"] {
+        let signal = BadgeSignal::from_description(description).unwrap();
+        taskbar.buttons[0].notification = Some(signal);
+        order_by_live_buttons(&mut apps, &taskbar);
+        assert_eq!(apps[0].notification, signal.notification());
+    }
 }
 
 #[tauri::command]
-pub async fn list_dock_apps(app: AppHandle) -> Result<Vec<DockApp>, String> {
+pub async fn list_dock_apps(
+    app: AppHandle,
+    source: WebviewWindow,
+    known_revision: Option<u32>,
+) -> Result<Option<DockAppsSnapshot>, String> {
+    if source.label() == "dock" && crate::desktop::dock_suppressed(&app) {
+        return Ok(None);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let taskbar = app.state::<TaskbarOrder>().snapshot();
         let settings = crate::desktop::window(&app, "settings")
@@ -1282,7 +1399,7 @@ pub async fn list_dock_apps(app: AppHandle) -> Result<Vec<DockApp>, String> {
             .ok();
         let app_order = app.state::<DockStore>().app_order();
         app.state::<AppCatalog>()
-            .refresh(&taskbar, settings, &app_order)
+            .refresh(&taskbar, settings, &app_order, known_revision)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1354,6 +1471,7 @@ pub fn set_app_pinned(
     data.preferences = next;
     if let Some(item) = data.apps.iter_mut().find(|item| item.id == id) {
         item.pinned = pinned;
+        data.revision = data.revision.wrapping_add(1);
     }
     let _ = app.emit("dock-apps-changed", ());
     Ok(())

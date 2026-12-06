@@ -30,16 +30,44 @@ impl BadgeSignal {
         }
     }
 
+    pub(crate) fn rank(self) -> (u8, u32, bool) {
+        match self {
+            Self::Clear => (0, 0, false),
+            Self::Unread(AppNotification { count: None, .. }) => (1, 0, false),
+            Self::Unread(AppNotification {
+                count: Some(count),
+                capped,
+            }) => (2, count, capped),
+        }
+    }
+
     pub fn from_description(description: &str) -> Option<Self> {
         let words: Vec<_> = description
-            .split(|c: char| !c.is_alphanumeric() && c != '+')
+            .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '-')
             .filter(|word| !word.is_empty())
             .map(str::to_lowercase)
             .collect();
         let is_subject = |word: &str| {
             matches!(
                 word,
-                "notification" | "notifications" | "mention" | "mentions" | "message" | "messages"
+                "notification"
+                    | "notifications"
+                    | "mention"
+                    | "mentions"
+                    | "message"
+                    | "messages"
+                    | "mail"
+                    | "email"
+                    | "emails"
+                    | "e-mail"
+                    | "e-mails"
+                    | "varsel"
+                    | "varsler"
+                    | "melding"
+                    | "meldinger"
+                    | "e-post"
+                    | "e-postmelding"
+                    | "e-postmeldinger"
             )
         };
         for (index, word) in words.iter().enumerate() {
@@ -48,14 +76,17 @@ impl BadgeSignal {
             }
             let preceding = &words[..index];
             let modifier = preceding.last().map(String::as_str);
-            let unread = matches!(modifier, Some("unread" | "new"));
+            let unread = matches!(
+                modifier,
+                Some("unread" | "new" | "ulest" | "uleste" | "ny" | "nye")
+            );
             let count = if unread {
                 preceding.iter().rev().nth(1)
             } else {
                 preceding.last()
             };
             if let Some(count) = count {
-                if count == "no" {
+                if matches!(count.as_str(), "no" | "ingen" | "intet") {
                     return Some(Self::Clear);
                 }
                 let digits = count.trim_end_matches('+');
@@ -71,6 +102,52 @@ impl BadgeSignal {
             }
         }
         None
+    }
+
+    pub(crate) fn from_discord_overlay(description: &str) -> Option<Self> {
+        let description = description.trim();
+        if description.eq_ignore_ascii_case("No Notifications") {
+            return Some(Self::Clear);
+        }
+        if description.eq_ignore_ascii_case("Unread messages") {
+            return Some(Self::Unread(AppNotification::dot()));
+        }
+
+        // Discord describes the zero-based index into its badge icons. The last icon is 9+.
+        let (index, label) = description.split_once(' ')?;
+        if !label.eq_ignore_ascii_case("notifications") {
+            return None;
+        }
+        match index.parse::<u32>().ok()? {
+            9 => AppNotification::numbered(9, true).map(Self::Unread),
+            index @ 0..=8 => AppNotification::numbered(index + 1, false).map(Self::Unread),
+            _ => None,
+        }
+    }
+
+    fn from_badge(payload: &str) -> Option<Self> {
+        let badge = payload.split_once("<badge")?.1.split_once('>')?.0;
+        let value = badge
+            .split_once("value")?
+            .1
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start();
+        let quote = value
+            .chars()
+            .next()
+            .filter(|quote| matches!(quote, '"' | '\''))?;
+        let value = value.get(1..)?.split_once(quote)?.0;
+        if let Ok(count) = value.parse::<u32>() {
+            return Some(AppNotification::numbered(count, false).map_or(Self::Clear, Self::Unread));
+        }
+        match value {
+            "none" => Some(Self::Clear),
+            "newMessage" | "alert" | "attention" | "activity" | "alarm" => {
+                Some(Self::Unread(AppNotification::dot()))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -88,25 +165,6 @@ impl AppNotification {
             capped,
         })
     }
-
-    fn from_badge(payload: &str) -> Option<Self> {
-        let badge = payload.split_once("<badge")?.1.split_once('>')?.0;
-        let value = badge
-            .split_once("value")?
-            .1
-            .trim_start()
-            .strip_prefix('=')?
-            .trim_start();
-        let quote = value
-            .chars()
-            .next()
-            .filter(|quote| matches!(quote, '"' | '\''))?;
-        let value = value.get(1..)?.split_once(quote)?.0;
-        if let Ok(count) = value.parse::<u32>() {
-            return Self::numbered(count, false);
-        }
-        matches!(value, "newMessage" | "alert" | "attention").then(Self::dot)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,9 +175,15 @@ pub(crate) enum MessagingApp {
     Discord,
     DiscordPtb,
     DiscordCanary,
+    Outlook,
+    ClassicOutlook,
 }
 
 impl MessagingApp {
+    pub(crate) fn is_discord(self) -> bool {
+        matches!(self, Self::Discord | Self::DiscordPtb | Self::DiscordCanary)
+    }
+
     pub fn from_identity(identity: &str) -> Option<Self> {
         match identity.split('!').next()? {
             "msteams_8wekyb3d8bbwe" => Some(Self::Teams),
@@ -128,6 +192,8 @@ impl MessagingApp {
             "com.squirrel.discord.discord" => Some(Self::Discord),
             "com.squirrel.discordptb.discordptb" => Some(Self::DiscordPtb),
             "com.squirrel.discordcanary.discordcanary" => Some(Self::DiscordCanary),
+            "microsoft.outlookforwindows_8wekyb3d8bbwe" => Some(Self::Outlook),
+            "microsoft.office.outlook.exe.15" => Some(Self::ClassicOutlook),
             _ => None,
         }
     }
@@ -140,28 +206,42 @@ impl MessagingApp {
             "discord.exe" => Some(Self::Discord),
             "discordptb.exe" => Some(Self::DiscordPtb),
             "discordcanary.exe" => Some(Self::DiscordCanary),
+            "olk.exe" => Some(Self::Outlook),
+            "outlook.exe" => Some(Self::ClassicOutlook),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Notifications {
-    pub badges: HashMap<String, AppNotification>,
-    app_badges: HashMap<MessagingApp, AppNotification>,
-    toasts: HashMap<MessagingApp, i64>,
+    pub(crate) badges: HashMap<String, BadgeSignal>,
+    app_badges: HashMap<MessagingApp, BadgeSignal>,
+    toasts: HashMap<String, i64>,
+    app_toasts: HashMap<MessagingApp, i64>,
 }
 
 impl Notifications {
-    pub fn messaging_badge(&self, app: MessagingApp) -> Option<AppNotification> {
+    pub(crate) fn messaging_badge(&self, app: MessagingApp) -> Option<BadgeSignal> {
         self.app_badges.get(&app).copied()
     }
 
-    pub fn toast_badge(&self, app: MessagingApp, seen_through: i64) -> Option<AppNotification> {
-        self.toasts
-            .get(&app)
-            .filter(|&&arrival| arrival > seen_through)
-            .map(|_| AppNotification::dot())
+    pub(crate) fn toast_badge<'a>(
+        &self,
+        identities: impl Iterator<Item = &'a str>,
+        app: Option<MessagingApp>,
+        seen_through: i64,
+    ) -> Option<AppNotification> {
+        // Discord reports its live unread state through the taskbar overlay.
+        // A retained Windows toast may outlast the message's unread state.
+        if app.is_some_and(MessagingApp::is_discord) {
+            return None;
+        }
+        identities
+            .filter_map(|identity| self.toasts.get(identity))
+            .chain(app.and_then(|app| self.app_toasts.get(&app)))
+            .any(|&arrival| arrival > seen_through)
+            .then(AppNotification::dot)
     }
 }
 
@@ -227,7 +307,7 @@ const NOTIFICATIONS_SQL: &CStr = c"
            n.Type = 'badge' COLLATE NOCASE
     FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId
     WHERE n.Type = 'badge' COLLATE NOCASE
-       OR (n.Type = 'toast' COLLATE NOCASE AND n.ArrivalTime > ?2)
+       OR (n.Type = 'toast' COLLATE NOCASE AND (n.ExpiryTime = 0 OR n.ExpiryTime > ?1))
     ORDER BY n.ArrivalTime DESC, n.Id DESC
 ";
 
@@ -237,22 +317,22 @@ pub(crate) fn current_filetime() -> i64 {
     (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime)
 }
 
-pub fn read(since: i64) -> Option<Notifications> {
+pub fn read() -> Option<Notifications> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     let path = Path::new(&local).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
     let filename = CString::new(path.to_str()?).ok()?;
-    read_database(&filename, current_filetime(), since)
+    read_database(&filename, current_filetime())
 }
 
-fn read_database(filename: &CStr, filetime: i64, since: i64) -> Option<Notifications> {
+fn read_database(filename: &CStr, filetime: i64) -> Option<Notifications> {
     let mut db = Database(null_mut());
     if unsafe { sqlite3_open_v2(filename.as_ptr(), &mut db.0, READ_ONLY, null()) } != 0 {
         return None;
     }
-    read_notifications(&db, filetime, since)
+    read_notifications(&db, filetime)
 }
 
-fn read_notifications(db: &Database, filetime: i64, since: i64) -> Option<Notifications> {
+fn read_notifications(db: &Database, filetime: i64) -> Option<Notifications> {
     let mut stmt = Statement(null_mut());
     unsafe {
         if sqlite3_prepare_v2(
@@ -263,7 +343,6 @@ fn read_notifications(db: &Database, filetime: i64, since: i64) -> Option<Notifi
             null_mut(),
         ) != 0
             || sqlite3_bind_int64(stmt.0, 1, filetime) != 0
-            || sqlite3_bind_int64(stmt.0, 2, since) != 0
         {
             return None;
         }
@@ -286,7 +365,7 @@ fn read_notifications(db: &Database, filetime: i64, since: i64) -> Option<Notifi
                         let newest_for_app = app.filter(|app| seen_app_badges.insert(*app));
                         if active {
                             if let Some(notification) =
-                                stmt.text(1).and_then(AppNotification::from_badge)
+                                stmt.text(1).and_then(BadgeSignal::from_badge)
                             {
                                 entries.badges.insert(identity, notification);
                                 if let Some(app) = newest_for_app {
@@ -295,11 +374,10 @@ fn read_notifications(db: &Database, filetime: i64, since: i64) -> Option<Notifi
                             }
                         }
                     } else if active {
+                        let arrival = sqlite3_column_int64(stmt.0, 3);
+                        entries.toasts.entry(identity).or_insert(arrival);
                         if let Some(app) = app {
-                            entries
-                                .toasts
-                                .entry(app)
-                                .or_insert_with(|| sqlite3_column_int64(stmt.0, 3));
+                            entries.app_toasts.entry(app).or_insert(arrival);
                         }
                     }
                 }
@@ -337,10 +415,38 @@ mod tests {
             BadgeSignal::from_description("0 notifications"),
             Some(BadgeSignal::Clear)
         );
+        assert_eq!(
+            BadgeSignal::from_description("Outlook, New mail"),
+            Some(BadgeSignal::Unread(AppNotification::dot()))
+        );
+        assert_eq!(
+            BadgeSignal::from_description("Teams, 3 uleste meldinger"),
+            AppNotification::numbered(3, false).map(BadgeSignal::Unread)
+        );
+        assert_eq!(
+            BadgeSignal::from_description("Ingen nye varsler"),
+            Some(BadgeSignal::Clear)
+        );
+        assert_eq!(BadgeSignal::from_description("Teams, Available"), None);
     }
 
     #[test]
-    fn reads_new_messaging_toasts_and_clears_expired_or_zero_badges() {
+    fn decodes_discord_overlay_indices_and_clear_state() {
+        for (description, expected) in [
+            ("No Notifications", Some(BadgeSignal::Clear)),
+            ("0 notifications", AppNotification::numbered(1, false).map(BadgeSignal::Unread)),
+            ("8 notifications", AppNotification::numbered(9, false).map(BadgeSignal::Unread)),
+            ("9 notifications", AppNotification::numbered(9, true).map(BadgeSignal::Unread)),
+            ("Unread messages", Some(BadgeSignal::Unread(AppNotification::dot()))),
+            ("", None),
+            ("2 running windows", None),
+        ] {
+            assert_eq!(BadgeSignal::from_discord_overlay(description), expected);
+        }
+    }
+
+    #[test]
+    fn reads_current_alerts_for_matching_apps_and_preserves_explicit_badge_clears() {
         let mut db = Database(null_mut());
         assert_eq!(
             unsafe { sqlite3_open_v2(c":memory:".as_ptr(), &mut db.0, 6, null()) },
@@ -356,7 +462,7 @@ mod tests {
         };
         run(c"CREATE TABLE NotificationHandler (RecordId INTEGER, PrimaryId TEXT)");
         run(c"CREATE TABLE Notification (Id INTEGER, HandlerId INTEGER, Type TEXT, Payload BLOB, ArrivalTime INTEGER, ExpiryTime INTEGER)");
-        run(c"INSERT INTO NotificationHandler VALUES (1, 'com.squirrel.Discord.Discord'), (2, 'App.B'), (3, 'MSTeams_8wekyb3d8bbwe!MSTeams'), (4, 'com.squirrel.DiscordCanary.DiscordCanary')");
+        run(c"INSERT INTO NotificationHandler VALUES (1, 'com.squirrel.Discord.Discord'), (2, 'App.B'), (3, 'MSTeams_8wekyb3d8bbwe!MSTeams'), (4, 'com.squirrel.DiscordCanary.DiscordCanary'), (5, 'Microsoft.Office.OUTLOOK.EXE.15')");
         run(c"INSERT INTO Notification VALUES
             (1, 1, 'toast', '<toast>Message</toast>', 9, 16),
             (2, 1, 'toast', '<toast>Message</toast>', 8, 15),
@@ -365,39 +471,59 @@ mod tests {
             (5, 2, 'badge', '<badge value=\"8\" />', 9, 0),
             (6, 2, 'badge', '<badge value=\"4\" />', 10, 0),
             (7, 3, 'toast', NULL, 7, 0),
-            (8, 4, 'toast', NULL, 9, 10)");
-        let snapshot = read_notifications(&db, 10, 7).unwrap();
+            (8, 4, 'toast', NULL, 9, 10),
+            (9, 5, 'toast', NULL, 10, 15)");
+        let snapshot = read_notifications(&db, 10).unwrap();
         assert!(!snapshot.badges.contains_key("com.squirrel.discord.discord"));
         assert_eq!(
             snapshot.badges["app.b"],
-            AppNotification::numbered(4, false).unwrap()
+            BadgeSignal::Unread(AppNotification::numbered(4, false).unwrap())
         );
         assert_eq!(
-            snapshot.toast_badge(MessagingApp::Discord, 8),
+            snapshot.toast_badge(
+                std::iter::once("com.squirrel.discord.discord"),
+                Some(MessagingApp::Discord),
+                0,
+            ),
+            None
+        );
+        assert_eq!(
+            snapshot.toast_badge(std::iter::empty(), Some(MessagingApp::Teams), 7),
+            None
+        );
+        assert_eq!(
+            snapshot.toast_badge(std::iter::empty(), Some(MessagingApp::DiscordCanary), 0),
+            None
+        );
+        assert_eq!(
+            snapshot.toast_badge(std::iter::once("app.b"), None, 0),
             Some(AppNotification::dot())
         );
-        assert_eq!(snapshot.toast_badge(MessagingApp::Discord, 9), None);
-        assert_eq!(snapshot.toast_badge(MessagingApp::Teams, 0), None);
-        assert_eq!(snapshot.toast_badge(MessagingApp::DiscordCanary, 0), None);
-        run(c"INSERT INTO Notification VALUES (9, 3, 'toast', NULL, 10, 15)");
         assert_eq!(
-            read_notifications(&db, 10, 7)
-                .unwrap()
-                .toast_badge(MessagingApp::Teams, 0),
+            snapshot.toast_badge(
+                std::iter::empty(),
+                MessagingApp::from_executable("OUTLOOK.EXE"),
+                0
+            ),
             Some(AppNotification::dot())
         );
         run(c"DELETE FROM Notification WHERE Id = 9");
         assert_eq!(
-            read_notifications(&db, 10, 7)
-                .unwrap()
-                .toast_badge(MessagingApp::Teams, 0),
+            read_notifications(&db, 10).unwrap().toast_badge(
+                std::iter::empty(),
+                Some(MessagingApp::ClassicOutlook),
+                0
+            ),
             None
         );
         run(c"UPDATE Notification SET ExpiryTime = 10 WHERE Id = 6");
-        assert!(read_notifications(&db, 10, 7).unwrap().badges.is_empty());
+        assert!(read_notifications(&db, 10).unwrap().badges.is_empty());
         run(c"UPDATE Notification SET ExpiryTime = 0, Payload = '<badge value=\"0\" />' WHERE Id = 6");
-        assert!(read_notifications(&db, 10, 7).unwrap().badges.is_empty());
+        assert_eq!(
+            read_notifications(&db, 10).unwrap().badges["app.b"],
+            BadgeSignal::Clear
+        );
         run(c"DELETE FROM Notification WHERE Type = 'badge'");
-        assert!(read_notifications(&db, 10, 7).unwrap().badges.is_empty());
+        assert!(read_notifications(&db, 10).unwrap().badges.is_empty());
     }
 }
