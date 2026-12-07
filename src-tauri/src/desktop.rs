@@ -100,6 +100,7 @@ struct DockPlacement {
     expanded: bool,
     revealed: bool,
     suppressed: bool,
+    notification_until: Option<Instant>,
     idle_since: Option<Instant>,
     hide_at: Option<Instant>,
     effects: Option<DockEffectScene>,
@@ -923,6 +924,7 @@ fn show_settings(app: &AppHandle, settings: &WebviewWindow) -> Result<(), String
         .and_then(|()| settings.unminimize())
         .and_then(|()| settings.set_focus())
         .map_err(|error| error.to_string())?;
+    let _ = app.emit_to("settings", "settings-visibility-changed", true);
     let _ = app.emit("dock-apps-changed", ());
     Ok(())
 }
@@ -973,7 +975,7 @@ fn place_dock(
     layout_width: Option<f64>,
     layout_height: Option<f64>,
     layout_icon_size: Option<f64>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     placement
         .0
         .lock()
@@ -984,7 +986,8 @@ fn place_dock(
         height: layout_height,
         icon_size: layout_icon_size,
     });
-    update_dock_placement(&app)
+    update_dock_placement(&app)?;
+    Ok(read_dock_revealed(placement))
 }
 
 fn update_dock_placement(app: &AppHandle) -> Result<(), String> {
@@ -1438,6 +1441,7 @@ fn set_revealed(
 fn hide_dock_now(app: &AppHandle, hwnd: HWND, state: &mut DockPlacement) {
     unsafe { ShowWindow(hwnd, SW_HIDE) };
     state.start_revealed = false;
+    state.notification_until = None;
     state.idle_since = None;
     state.hide_at = None;
     hide_dock_effects(app, state);
@@ -1449,6 +1453,36 @@ fn hide_dock_now(app: &AppHandle, hwnd: HWND, state: &mut DockPlacement) {
 #[tauri::command]
 fn read_dock_revealed(placement: State<'_, Placement>) -> bool {
     placement.0.lock().is_ok_and(|state| state.revealed)
+}
+
+#[tauri::command]
+fn reveal_dock_for_notification(
+    app: AppHandle,
+    source: WebviewWindow,
+    placement: State<'_, Placement>,
+    store: State<'_, DockStore>,
+) -> Result<bool, String> {
+    let settings = store.current();
+    if source.label() != "dock"
+        || !settings.notification_bounce
+        || dock_session::SESSION.paused()
+        || !animations_enabled()
+    {
+        return Ok(false);
+    }
+    let mut state = placement.0.lock().map_err(|error| error.to_string())?;
+    if state.suppressed || !state.layout.is_some_and(|layout| layout.has_content) {
+        return Ok(false);
+    }
+    if settings.auto_hide {
+        let hwnd = handle(&source)?;
+        let entering = !state.revealed;
+        let reveal = if entering { u64::from(settings.reveal_duration) } else { 0 };
+        state.notification_until = Some(Instant::now() + Duration::from_millis(1250 + reveal));
+        state.idle_since = None;
+        set_revealed(&app, hwnd, &mut state, true, settings.reveal_duration);
+    }
+    Ok(state.revealed)
 }
 
 pub(crate) fn dock_suppressed(app: &AppHandle) -> bool {
@@ -1576,6 +1610,7 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
     }
     if !settings.auto_hide {
         state.start_revealed = false;
+        state.notification_until = None;
         set_revealed(app, hwnd, &mut state, true, settings.reveal_duration);
         state.idle_since = None;
         return;
@@ -1617,11 +1652,17 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
         && cursor.y >= hit.top - layout.margin
         && cursor.y < hit.top + hit.height + layout.margin;
     let now = Instant::now();
+    let notification_active = settings.notification_bounce
+        && state.notification_until.is_some_and(|until| now < until);
+    if !notification_active {
+        state.notification_until = None;
+    }
     if std::mem::replace(&mut state.start_revealed, panel.is_some()) && panel.is_none() {
         state.idle_since = Some(now - Duration::from_millis(450));
     }
     if edge
         || dragging
+        || notification_active
         || panel.is_some()
         || start_open
         || app.state::<PopupState>().editing()
@@ -1984,7 +2025,9 @@ pub fn run(dock_only: bool) {
                     api.prevent_close();
                     let app = window.app_handle();
                     app.state::<PopupState>().set_editing(app, false);
-                    let _ = window.hide();
+                    if window.hide().is_ok() {
+                        let _ = app.emit_to("settings", "settings-visibility-changed", false);
+                    }
                     let _ = app.emit("dock-apps-changed", ());
                 }
             }
@@ -2008,6 +2051,7 @@ pub fn run(dock_only: bool) {
             dock_config::share::export_saved_dock,
             dock_config::share::import_saved_dock,
             apps::list_dock_apps,
+            apps::refresh_dock_app_icon,
             apps::activate_app,
             apps::launch_app,
             apps::set_app_pinned,
@@ -2019,6 +2063,7 @@ pub fn run(dock_only: bool) {
             quit_spacebar,
             place_dock,
             read_dock_revealed,
+            reveal_dock_for_notification,
             read_dock_suppressed,
             set_dock_expanded,
             prepare_dock_effects,
@@ -2068,6 +2113,7 @@ pub fn run(dock_only: bool) {
             start_menu::toggle_start_menu,
             start_launcher::read_start_apps,
             start_launcher::read_start_icons,
+            start_launcher::refresh_start_app_icon,
             start_launcher::read_start_preferences,
             start_launcher::save_start_preferences,
             start_launcher::set_start_favorite,

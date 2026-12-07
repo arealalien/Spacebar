@@ -47,6 +47,7 @@ export interface Settings {
   previewDisplay: 'window' | 'dock';
   indicators: boolean;
   notificationBadges: 'dot' | 'none' | 'count';
+  notificationBounce: boolean;
   hideSettingsIcon: boolean;
   hideInFullscreen: boolean;
   autoHide: boolean;
@@ -84,7 +85,7 @@ export const defaultAppAppearance: AppAppearance = {
 export const defaults: Settings = {
   edge: 'bottom', alignment: 'center', fullSpan: false,
   iconSize: 46, spacing: 10, padding: 8, offset: 12, zoom: 1.55, falloff: 2.1, duration: 420,
-  magnify: true, names: true, previews: true, previewDisplay: 'window', indicators: true, notificationBadges: 'dot',
+  magnify: true, names: true, previews: true, previewDisplay: 'window', indicators: true, notificationBadges: 'dot', notificationBounce: false,
   hideSettingsIcon: false, hideInFullscreen: true, autoHide: false, replaceTaskbar: true, replaceWindowsStart: false,
   startMenuKind: 'native', startMenuLayout: 'compact',
   revealDuration: 260, revealAnimation: 'easing', bounceAmount: 35,
@@ -123,6 +124,7 @@ export interface DockApp {
   active: boolean;
   pinned?: boolean;
   notification?: AppNotification;
+  notificationActivity?: number;
 }
 
 export const demoApps: DockApp[] = [
@@ -166,6 +168,7 @@ export function normalizeSettings(value: unknown, items?: Parameters<typeof hasL
     ...defaults, ...preferences, material,
     spotifyFrosted: stored.spotifyFrosted !== false,
     dockSnow: stored.dockSnow === true,
+    notificationBounce: stored.notificationBounce === true,
     hideInFullscreen: stored.hideInFullscreen !== false,
     startMenuKind: stored.startMenuKind === 'native' || stored.startMenuKind === 'spacebar'
       ? stored.startMenuKind : items && hasLegacySpacebarStart(items) ? 'spacebar' : defaults.startMenuKind,

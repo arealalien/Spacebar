@@ -190,7 +190,7 @@ pub fn open_context_menu(
             ..
         } => (
             218.0,
-            110.0
+            142.0
                 + if *pinned || *can_pin { 32.0 } else { 0.0 }
                 + if *running { 68.0 } else { 0.0 },
         ),
@@ -222,6 +222,7 @@ pub fn open_context_menu(
         close_context_menu(app, state);
         return Err(error.to_string());
     }
+    let _ = app.emit_to("context", "surface-revealed", ());
     Ok(())
 }
 

@@ -42,6 +42,44 @@ impl BadgeSignal {
     }
 
     pub fn from_description(description: &str) -> Option<Self> {
+        Self::from_description_with_activity(description, false)
+    }
+
+    pub(crate) fn from_teams_description(description: &str) -> Option<Self> {
+        if let Some((label, count)) = description.split_once(':') {
+            let label = label.trim().to_ascii_lowercase();
+            if matches!(
+                label.as_str(),
+                "badge" | "badge count" | "unread" | "unread messages" | "new activity"
+                    | "notifications" | "varsler" | "ny aktivitet"
+            ) {
+                if let Some(signal) = Self::from_count(count) {
+                    return Some(signal);
+                }
+            }
+        }
+        Self::from_description_with_activity(description, true)
+    }
+
+    pub(crate) fn from_teams_overlay(description: &str) -> Option<Self> {
+        Self::from_count(description).or_else(|| Self::from_teams_description(description))
+    }
+
+    fn from_count(count: &str) -> Option<Self> {
+        let count = count.trim_matches(|character: char| {
+            character.is_whitespace() || matches!(character, '\u{200e}' | '\u{200f}' | '\u{061c}')
+        });
+        let digits = count.strip_suffix('+').unwrap_or(count);
+        if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        Some(
+            AppNotification::numbered(digits.parse().ok()?, digits != count)
+                .map_or(Self::Clear, Self::Unread),
+        )
+    }
+
+    fn from_description_with_activity(description: &str, teams: bool) -> Option<Self> {
         let words: Vec<_> = description
             .split(|c: char| !c.is_alphanumeric() && c != '+' && c != '-')
             .filter(|word| !word.is_empty())
@@ -68,7 +106,11 @@ impl BadgeSignal {
                     | "e-post"
                     | "e-postmelding"
                     | "e-postmeldinger"
-            )
+            ) || (teams && matches!(
+                word,
+                "activity" | "activities" | "chat" | "chats" | "unreads"
+                    | "aktivitet" | "aktiviteter" | "samtale" | "samtaler"
+            ))
         };
         for (index, word) in words.iter().enumerate() {
             if !is_subject(word) {
@@ -79,7 +121,7 @@ impl BadgeSignal {
             let unread = matches!(
                 modifier,
                 Some("unread" | "new" | "ulest" | "uleste" | "ny" | "nye")
-            );
+            ) || (teams && matches!(modifier, Some("unseen" | "usett" | "usette")));
             let count = if unread {
                 preceding.iter().rev().nth(1)
             } else {
@@ -89,12 +131,8 @@ impl BadgeSignal {
                 if matches!(count.as_str(), "no" | "ingen" | "intet") {
                     return Some(Self::Clear);
                 }
-                let digits = count.trim_end_matches('+');
-                if let Ok(number) = digits.parse::<u32>() {
-                    return Some(
-                        AppNotification::numbered(number, digits != count)
-                            .map_or(Self::Clear, Self::Unread),
-                    );
+                if let Some(signal) = Self::from_count(count) {
+                    return Some(signal);
                 }
             }
             if unread {
@@ -152,6 +190,10 @@ impl BadgeSignal {
 }
 
 impl AppNotification {
+    pub(crate) fn has_count(self) -> bool {
+        self.count.is_some()
+    }
+
     fn dot() -> Self {
         Self {
             count: None,
@@ -180,21 +222,48 @@ pub(crate) enum MessagingApp {
 }
 
 impl MessagingApp {
+    pub(crate) fn is_teams(self) -> bool {
+        matches!(self, Self::Teams | Self::PersonalTeams | Self::ClassicTeams)
+    }
+
     pub(crate) fn is_discord(self) -> bool {
         matches!(self, Self::Discord | Self::DiscordPtb | Self::DiscordCanary)
     }
 
     pub fn from_identity(identity: &str) -> Option<Self> {
-        match identity.split('!').next()? {
-            "msteams_8wekyb3d8bbwe" => Some(Self::Teams),
-            "microsoftteams_8wekyb3d8bbwe" => Some(Self::PersonalTeams),
+        let identity = identity.split('!').next()?.trim();
+        let normalized;
+        let identity = if identity.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            normalized = identity.to_ascii_lowercase();
+            &normalized
+        } else {
+            identity
+        };
+        let identity = identity.strip_prefix("shell:appsfolder\\").unwrap_or(identity);
+        match identity {
+            "msteams" | "msteams_8wekyb3d8bbwe" => Some(Self::Teams),
+            "microsoftteams" | "microsoftteams_8wekyb3d8bbwe" => Some(Self::PersonalTeams),
             "com.squirrel.teams.teams" => Some(Self::ClassicTeams),
             "com.squirrel.discord.discord" => Some(Self::Discord),
             "com.squirrel.discordptb.discordptb" => Some(Self::DiscordPtb),
             "com.squirrel.discordcanary.discordcanary" => Some(Self::DiscordCanary),
             "microsoft.outlookforwindows_8wekyb3d8bbwe" => Some(Self::Outlook),
             "microsoft.office.outlook.exe.15" => Some(Self::ClassicOutlook),
-            _ => None,
+            _ => {
+                if let Some(package) = identity.strip_suffix("_8wekyb3d8bbwe") {
+                    // Some shell entries expose the installed package's full name.
+                    if package.starts_with("msteams_") {
+                        return Some(Self::Teams);
+                    }
+                    if package.starts_with("microsoftteams_") {
+                        return Some(Self::PersonalTeams);
+                    }
+                }
+                if identity.ends_with(".exe") {
+                    return Self::from_executable(Path::new(identity).file_name()?.to_str()?);
+                }
+                None
+            }
         }
     }
 
@@ -226,6 +295,18 @@ impl Notifications {
         self.app_badges.get(&app).copied()
     }
 
+    pub(crate) fn toast_activity<'a>(
+        &self,
+        identities: impl Iterator<Item = &'a str>,
+        app: Option<MessagingApp>,
+    ) -> Option<i64> {
+        identities
+            .filter_map(|identity| self.toasts.get(identity))
+            .chain(app.and_then(|app| self.app_toasts.get(&app)))
+            .copied()
+            .max()
+    }
+
     pub(crate) fn toast_badge<'a>(
         &self,
         identities: impl Iterator<Item = &'a str>,
@@ -237,10 +318,8 @@ impl Notifications {
         if app.is_some_and(MessagingApp::is_discord) {
             return None;
         }
-        identities
-            .filter_map(|identity| self.toasts.get(identity))
-            .chain(app.and_then(|app| self.app_toasts.get(&app)))
-            .any(|&arrival| arrival > seen_through)
+        self.toast_activity(identities, app)
+            .is_some_and(|arrival| arrival > seen_through)
             .then(AppNotification::dot)
     }
 }
@@ -315,6 +394,11 @@ pub(crate) fn current_filetime() -> i64 {
     let mut time = FILETIME::default();
     unsafe { GetSystemTimeAsFileTime(&mut time) };
     (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime)
+}
+
+pub(crate) fn filetime_to_unix_millis(filetime: i64) -> i64 {
+    const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+    (filetime - UNIX_EPOCH_FILETIME) / 10_000
 }
 
 pub fn read() -> Option<Notifications> {
@@ -446,6 +530,38 @@ mod tests {
     }
 
     #[test]
+    fn decodes_teams_activity_counts_without_using_presence_status() {
+        let count = |count, capped| AppNotification::numbered(count, capped).map(BadgeSignal::Unread);
+        for (description, expected) in [
+            ("1 notification", count(1, false)),
+            ("\u{200e}9+", count(9, true)),
+            ("3 unseen activities", count(3, false)),
+            ("Badge count: 4", count(4, false)),
+            ("Varsler: 8", count(8, false)),
+            ("2 nye aktiviteter", count(2, false)),
+            ("No new activity", Some(BadgeSignal::Clear)),
+            ("0", Some(BadgeSignal::Clear)),
+            ("New activity", Some(BadgeSignal::Unread(AppNotification::dot()))),
+            ("Available", None),
+            ("Status: Do not disturb", None),
+            ("2 running windows", None),
+        ] {
+            assert_eq!(BadgeSignal::from_teams_overlay(description), expected, "{description}");
+        }
+    }
+
+    #[test]
+    fn identifies_teams_package_and_executable_aliases() {
+        assert_eq!(MessagingApp::from_identity("MSTeams_8wekyb3d8bbwe!MSTeams"), Some(MessagingApp::Teams));
+        assert_eq!(MessagingApp::from_identity("MSTeams_23247.1112.2396.409_x64__8wekyb3d8bbwe!MSTeams"), Some(MessagingApp::Teams));
+        assert_eq!(MessagingApp::from_identity(r"C:\Program Files\WindowsApps\MSTeams_23247.1112.2396.409_x64__8wekyb3d8bbwe\ms-teams.exe"), Some(MessagingApp::Teams));
+        assert_eq!(MessagingApp::from_identity("MicrosoftTeams_8wekyb3d8bbwe!MicrosoftTeams"), Some(MessagingApp::PersonalTeams));
+        assert_eq!(MessagingApp::from_identity(r"shell:AppsFolder\MSTeams_8wekyb3d8bbwe!MSTeams"), Some(MessagingApp::Teams));
+        assert_eq!(MessagingApp::from_identity("com.squirrel.teams.Teams"), Some(MessagingApp::ClassicTeams));
+        assert_eq!(MessagingApp::from_identity("TeamsMeetingAddin.exe"), None);
+    }
+
+    #[test]
     fn reads_current_alerts_for_matching_apps_and_preserves_explicit_badge_clears() {
         let mut db = Database(null_mut());
         assert_eq!(
@@ -462,7 +578,7 @@ mod tests {
         };
         run(c"CREATE TABLE NotificationHandler (RecordId INTEGER, PrimaryId TEXT)");
         run(c"CREATE TABLE Notification (Id INTEGER, HandlerId INTEGER, Type TEXT, Payload BLOB, ArrivalTime INTEGER, ExpiryTime INTEGER)");
-        run(c"INSERT INTO NotificationHandler VALUES (1, 'com.squirrel.Discord.Discord'), (2, 'App.B'), (3, 'MSTeams_8wekyb3d8bbwe!MSTeams'), (4, 'com.squirrel.DiscordCanary.DiscordCanary'), (5, 'Microsoft.Office.OUTLOOK.EXE.15')");
+        run(c"INSERT INTO NotificationHandler VALUES (1, 'com.squirrel.Discord.Discord'), (2, 'App.B'), (3, 'MSTeams_8wekyb3d8bbwe!MSTeams'), (4, 'com.squirrel.DiscordCanary.DiscordCanary'), (5, 'Microsoft.Office.OUTLOOK.EXE.15'), (6, 'MSTeams')");
         run(c"INSERT INTO Notification VALUES
             (1, 1, 'toast', '<toast>Message</toast>', 9, 16),
             (2, 1, 'toast', '<toast>Message</toast>', 8, 15),
@@ -472,7 +588,8 @@ mod tests {
             (6, 2, 'badge', '<badge value=\"4\" />', 10, 0),
             (7, 3, 'toast', NULL, 7, 0),
             (8, 4, 'toast', NULL, 9, 10),
-            (9, 5, 'toast', NULL, 10, 15)");
+            (9, 5, 'toast', NULL, 10, 15),
+            (10, 6, 'toast', NULL, 8, 15)");
         let snapshot = read_notifications(&db, 10).unwrap();
         assert!(!snapshot.badges.contains_key("com.squirrel.discord.discord"));
         assert_eq!(
@@ -488,8 +605,20 @@ mod tests {
             None
         );
         assert_eq!(
-            snapshot.toast_badge(std::iter::empty(), Some(MessagingApp::Teams), 7),
+            snapshot.toast_badge(std::iter::empty(), Some(MessagingApp::Teams), 8),
             None
+        );
+        assert_eq!(
+            snapshot.toast_badge(std::iter::empty(), Some(MessagingApp::Teams), 7),
+            Some(AppNotification::dot())
+        );
+        assert_eq!(
+            snapshot.toast_activity(std::iter::once("msteams_8wekyb3d8bbwe!msteams"), Some(MessagingApp::Teams)),
+            Some(8)
+        );
+        assert_eq!(
+            snapshot.toast_activity(std::iter::empty(), Some(MessagingApp::Discord)),
+            Some(9)
         );
         assert_eq!(
             snapshot.toast_badge(std::iter::empty(), Some(MessagingApp::DiscordCanary), 0),

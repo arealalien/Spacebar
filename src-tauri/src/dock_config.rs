@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -74,11 +75,14 @@ pub(crate) struct SavedDockResult {
 }
 
 impl DockData {
-    fn load(path: &Path, directory: &Path) -> Self {
-        if let Some(mut data) = fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-        {
+    fn load(path: &Path, directory: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(bytes) = bytes {
+            let mut data: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
             data.settings = data.settings.normalized();
             data.settings.migrate_start_menu(migrate_widget_items(&mut data.widgets.items));
             if !valid_layout(&data.widgets.items) {
@@ -88,7 +92,7 @@ impl DockData {
                 dock.settings.migrate_start_menu(migrate_widget_items(&mut dock.items));
                 valid_layout(&dock.items)
             });
-            return data;
+            return Ok(data);
         }
         let mut settings = fs::read(directory.join("settings.json"))
             .ok()
@@ -96,11 +100,11 @@ impl DockData {
             .unwrap_or_default();
         let (widgets, legacy_spacebar) = Layout::load_legacy(directory);
         settings.migrate_start_menu(legacy_spacebar);
-        Self {
+        Ok(Self {
             settings: settings.normalized(),
             widgets,
             ..Self::default()
-        }
+        })
     }
 
     fn spacebar_start_enabled(&self) -> bool {
@@ -196,23 +200,44 @@ fn dock_name(name: &str) -> Result<String, String> {
 pub(crate) struct DockStore {
     path: PathBuf,
     data: Mutex<DockData>,
+    load_error: Option<String>,
 }
 
 impl DockStore {
     pub fn load(app: &AppHandle) -> tauri::Result<Self> {
         let directory = app.path().app_config_dir()?;
-        let path = directory.join("dock.json");
-        let mut data = DockData::load(&path, &directory);
-        data.app_appearance
-            .get_or_insert_with(|| data.settings.legacy_app_appearance());
+        let store = Self::from_directory(&directory);
+        let data = store.data.lock().unwrap_or_else(|error| error.into_inner());
         start_menu::set_spacebar_start(
             data.spacebar_start_enabled(),
             data.settings.replace_windows_start,
         );
-        Ok(Self {
+        drop(data);
+        Ok(store)
+    }
+
+    fn from_directory(directory: &Path) -> Self {
+        let path = directory.join("dock.json");
+        let (mut data, load_error) = match DockData::load(&path, directory) {
+            Ok(data) => (data, None),
+            Err(error) => {
+                let message = format!(
+                    "Couldn’t load {}. Dock settings are read-only until the file is repaired and Spacebar restarts. {error}",
+                    path.display()
+                );
+                eprintln!("{message}");
+                let mut fallback = DockData::default();
+                fallback.settings.replace_taskbar = false;
+                (fallback, Some(message))
+            }
+        };
+        data.app_appearance
+            .get_or_insert_with(|| data.settings.legacy_app_appearance());
+        Self {
             path,
             data: Mutex::new(data),
-        })
+            load_error,
+        }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, DockData>, String> {
@@ -220,6 +245,9 @@ impl DockStore {
     }
 
     fn commit(&self, current: &mut DockData, next: DockData) -> Result<(), String> {
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
         save_json(&self.path, &next)?;
         *current = next;
         Ok(())
@@ -234,6 +262,25 @@ impl DockStore {
 
     pub fn widgets(&self) -> Result<Layout, String> {
         Ok(self.lock()?.widgets.clone())
+    }
+
+    pub(crate) fn replace_folder_app_icon(
+        &self,
+        id: &str,
+        app_id: &str,
+        icon: &str,
+    ) -> Result<Option<Layout>, String> {
+        let mut current = self.lock()?;
+        let mut next = current.clone();
+        if !Item::replace_folder_app_icon(&mut next.widgets.items, id, app_id, icon)? {
+            return Ok(None);
+        }
+        if !valid_layout(&next.widgets.items) {
+            return Err("The refreshed icon is too large to save.".into());
+        }
+        next.widgets.revision = next.widgets.revision.wrapping_add(1);
+        self.commit(&mut current, next)?;
+        Ok(Some(current.widgets.clone()))
     }
 
     pub(crate) fn dock_exclusions(&self) -> Result<Vec<PathBuf>, String> {
@@ -345,8 +392,14 @@ fn moved_app_order(
 }
 
 #[tauri::command]
-pub fn read_settings(store: State<'_, DockStore>) -> Settings {
-    store.current()
+pub fn read_settings(
+    source: tauri::WebviewWindow,
+    store: State<'_, DockStore>,
+) -> Result<Settings, String> {
+    if let Some(error) = store.load_error.as_ref().filter(|_| source.label() == "settings") {
+        return Err(error.clone());
+    }
+    Ok(store.current())
 }
 
 #[tauri::command]
@@ -449,6 +502,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refreshing_a_folder_app_icon_saves_only_the_matching_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dock.json");
+        let original = serde_json::json!({
+            "widgets": { "revision": 7, "items": [{
+                "id": "folder", "kind": "folder", "children": [
+                    { "id": "first", "kind": "app", "appId": "a", "icon": "data:image/png;base64,old" },
+                    { "id": "second", "kind": "app", "appId": "b", "icon": "data:image/png;base64,keep" }
+                ]
+            }] }
+        });
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let store = DockStore::from_directory(directory.path());
+        let icon = "data:image/png;base64,new";
+
+        assert!(store.replace_folder_app_icon("first", "b", icon).is_err());
+        assert_eq!(store.widgets().unwrap().revision, 7);
+        let result = store.replace_folder_app_icon("first", "a", icon).unwrap().unwrap();
+        assert_eq!(result.revision, 8);
+        assert!(store.replace_folder_app_icon("first", "a", icon).unwrap().is_none());
+
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(data["widgets"]["revision"], 8);
+        let children = &data["widgets"]["items"][0]["children"];
+        assert_eq!(children[0]["icon"], icon);
+        assert_eq!(children[1]["icon"], "data:image/png;base64,keep");
+    }
+
+    #[test]
+    fn an_unreadable_dock_configuration_stays_read_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dock.json");
+        let original = br#"{"settings":{"material":"unknown-material"},"savedDocks":[]}"#;
+        fs::write(&path, original).unwrap();
+
+        let store = DockStore::from_directory(directory.path());
+        assert!(!store.current().replace_taskbar);
+        let mut current = store.lock().unwrap();
+        let error = store.commit(&mut current, DockData::default()).unwrap_err();
+        assert!(error.contains("read-only"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn upgrades_both_old_start_widgets_to_one_and_keeps_the_selected_menu() {
         use serde_json::json;
 
@@ -463,7 +560,7 @@ mod tests {
             "savedDocks": [{ "id": "native", "name": "Windows", "settings": {},
                 "items": [{ "id": "start", "kind": "start" }] }]
         })).unwrap()).unwrap();
-        let mut data = DockData::load(&path, temp.path());
+        let mut data = DockData::load(&path, temp.path()).unwrap();
         assert!(data.spacebar_start_enabled());
         assert!(data.settings.replace_windows_start);
         assert_eq!(data.settings.start_menu_layout, crate::settings::StartMenuLayout::FullScreen);
@@ -536,6 +633,7 @@ mod tests {
         let store = DockStore {
             data: Mutex::new(data),
             path: directory.path().join("dock.json"),
+            load_error: None,
         };
         let saved = store.edit_start_preferences(|current| {
             current.app_layout = crate::start_launcher::StartAppLayout::Grid;

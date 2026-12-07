@@ -4,9 +4,9 @@ use std::{
     os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     ptr::null,
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0},
@@ -21,6 +21,7 @@ use windows_sys::Win32::{
 };
 
 pub const GUARD_ARGUMENT: &str = "--taskbar-guardian";
+const RESTORE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct Replacement(Mutex<Option<Guardian>>);
@@ -28,19 +29,38 @@ pub struct Replacement(Mutex<Option<Guardian>>);
 struct Guardian {
     process: Child,
     auto_hide: Option<bool>,
+    stop_requested_at: Option<Instant>,
 }
 
 impl Replacement {
     pub fn update(&self, enabled: bool, auto_hide: bool) -> Result<(), String> {
         let mut child = self.0.lock().map_err(|error| error.to_string())?;
         if !enabled {
-            stop(&mut child);
+            if let Some(guard) = child.as_mut() {
+                guard.request_stop();
+            }
+        }
+        if let Some(guard) = child.as_mut() {
+            match guard.process.try_wait() {
+                Ok(Some(_)) => *child = None,
+                Err(error) if enabled => {
+                    return Err(format!("Couldn’t check the taskbar guardian. {error}"));
+                }
+                _ => {}
+            }
+        }
+        if !enabled {
             return Ok(());
         }
-        if !child
-            .as_mut()
-            .is_some_and(|guard| matches!(guard.process.try_wait(), Ok(None)))
-        {
+        if let Some(stopping) = child.as_ref().and_then(|guard| guard.stop_requested_at) {
+            // Let the old guardian finish restoring Explorer before starting another one.
+            return if stopping.elapsed() >= RESTORE_GRACE {
+                Err("Windows is taking longer than expected to restore the taskbar.".into())
+            } else {
+                Ok(())
+            };
+        }
+        if child.is_none() {
             let exe = std::env::current_exe().map_err(|error| error.to_string())?;
             *child = Some(Guardian {
                 process: Command::new(exe)
@@ -52,6 +72,7 @@ impl Replacement {
                     .spawn()
                     .map_err(|error| format!("Couldn't replace the Windows taskbar. {error}"))?,
                 auto_hide: None,
+                stop_requested_at: None,
             });
         }
         if let Some(guard) = child
@@ -71,17 +92,11 @@ impl Replacement {
     }
 }
 
-impl Drop for Replacement {
-    fn drop(&mut self) {
-        stop(self.0.get_mut().unwrap_or_else(|error| error.into_inner()));
-    }
-}
-
-fn stop(child: &mut Option<Guardian>) {
-    if let Some(Guardian { mut process, .. }) = child.take() {
+impl Guardian {
+    fn request_stop(&mut self) {
         // EOF also reaches the guardian if Windows terminates the dock process.
-        drop(process.stdin.take());
-        let _ = process.wait();
+        self.stop_requested_at.get_or_insert_with(Instant::now);
+        drop(self.process.stdin.take());
     }
 }
 
@@ -128,26 +143,25 @@ fn shell_bar(hwnd: HWND) -> Option<(u32, bool)> {
 }
 
 #[derive(Default)]
-struct Taskbars {
-    originals: HashMap<HWND, (u32, bool)>,
-    visible: bool,
-    original_auto_hide: Option<bool>,
-    synced: Option<(HWND, u32, bool)>,
+struct TaskbarVisibility {
+    originals: HashMap<usize, (u32, bool)>,
+    stopping: bool,
 }
 
-impl Taskbars {
-    fn show(&mut self, visible: bool) {
-        self.visible = visible;
-        unsafe {
-            EnumWindows(Some(apply_visibility), (self as *mut Self) as LPARAM);
+impl TaskbarVisibility {
+    fn hide(&mut self) -> bool {
+        if self.stopping {
+            return false;
         }
+        unsafe {
+            EnumWindows(Some(hide_taskbar), (self as *mut Self) as LPARAM);
+        }
+        true
     }
 
     fn restore(&self) {
-        if let (Some(auto_hide), Some((hwnd, _))) = (self.original_auto_hide, primary_taskbar()) {
-            sync_auto_hide(hwnd, auto_hide);
-        }
         for (&hwnd, &(pid, visible)) in &self.originals {
+            let hwnd = hwnd as HWND;
             if shell_bar(hwnd).is_some_and(|(current, _)| current == pid) {
                 unsafe {
                     ShowWindowAsync(hwnd, show_mode(visible));
@@ -155,17 +169,30 @@ impl Taskbars {
             }
         }
     }
+}
 
+#[derive(Default)]
+struct TaskbarAutoHide {
+    original: Option<bool>,
+    synced: Option<(HWND, u32, bool)>,
+}
+
+impl TaskbarAutoHide {
     fn sync(&mut self, auto_hide: bool) {
-        self.show(false);
         if let Some((hwnd, pid)) = primary_taskbar() {
             if self.synced != Some((hwnd, pid, auto_hide)) {
                 let original = sync_auto_hide(hwnd, auto_hide);
-                self.original_auto_hide.get_or_insert(original);
+                self.original.get_or_insert(original);
                 self.synced = Some((hwnd, pid, auto_hide));
             }
         } else {
             self.synced = None;
+        }
+    }
+
+    fn restore(&self) {
+        if let (Some(auto_hide), Some((hwnd, _))) = (self.original, primary_taskbar()) {
+            sync_auto_hide(hwnd, auto_hide);
         }
     }
 }
@@ -203,15 +230,18 @@ fn show_mode(visible: bool) -> i32 {
     }
 }
 
-unsafe extern "system" fn apply_visibility(hwnd: HWND, data: LPARAM) -> i32 {
-    let bars = &mut *(data as *mut Taskbars);
+unsafe extern "system" fn hide_taskbar(hwnd: HWND, data: LPARAM) -> i32 {
+    let bars = &mut *(data as *mut TaskbarVisibility);
     if let Some((pid, visible)) = shell_bar(hwnd) {
-        let original = bars.originals.entry(hwnd).or_insert((pid, visible));
+        let original = bars
+            .originals
+            .entry(hwnd as usize)
+            .or_insert((pid, visible));
         if original.0 != pid {
             *original = (pid, visible);
         }
-        if visible != bars.visible {
-            ShowWindowAsync(hwnd, show_mode(bars.visible));
+        if visible {
+            ShowWindowAsync(hwnd, SW_HIDE);
         }
     }
     1
@@ -221,6 +251,8 @@ pub fn guard() {
     let Some(_lock) = GuardLock::acquire() else {
         return;
     };
+    let bars = Arc::new(Mutex::new(TaskbarVisibility::default()));
+    let restore_bars = Arc::clone(&bars);
     let (writer, pipe) = mpsc::channel();
     thread::spawn(move || {
         let mut input = std::io::stdin().lock();
@@ -230,8 +262,14 @@ pub fn guard() {
                 break;
             }
         }
+        // Queue visibility restoration even if the guardian is waiting on Explorer's auto-hide call.
+        let mut restore_bars = restore_bars
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        restore_bars.stopping = true;
+        restore_bars.restore();
     });
-    let mut bars = Taskbars::default();
+    let mut auto_hide_state = TaskbarAutoHide::default();
     let mut auto_hide = None;
     loop {
         match pipe.recv_timeout(Duration::from_millis(100)) {
@@ -240,8 +278,70 @@ pub fn guard() {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if let Some(enabled) = auto_hide {
-            bars.sync(enabled);
+            let still_running = bars.lock().is_ok_and(|mut bars| bars.hide());
+            if still_running {
+                auto_hide_state.sync(enabled);
+            }
         }
     }
-    bars.restore();
+    auto_hide_state.restore();
+    bars.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_guardian_does_not_block_replacement_updates() {
+        const STALLED_GUARDIAN: &str = "SPACEBAR_TEST_STALLED_TASKBAR_GUARDIAN";
+        if std::env::var_os(STALLED_GUARDIAN).is_some() {
+            // Simulate Explorer withholding a response after the input pipe closes.
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let process = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "replacement::tests::retiring_guardian_does_not_block_replacement_updates",
+            ])
+            .env(STALLED_GUARDIAN, "1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = process.id();
+        let replacement = Replacement(Mutex::new(Some(Guardian {
+            process,
+            auto_hide: Some(false),
+            stop_requested_at: None,
+        })));
+
+        let stop = replacement.update(false, false);
+        let restart_while_restoring = replacement.update(true, true);
+        {
+            let mut slot = replacement.0.lock().unwrap();
+            let guardian = slot
+                .as_mut()
+                .expect("the old guardian should still be tracked");
+            guardian.stop_requested_at = Some(Instant::now() - RESTORE_GRACE);
+        }
+        let restart_after_deadline = replacement.update(true, true);
+        let mut guardian = replacement.0.into_inner().unwrap().unwrap();
+        let tracked_pid = guardian.process.id();
+        let pipe_closed = guardian.process.stdin.is_none();
+        let still_restoring = guardian.process.try_wait().unwrap().is_none();
+        let _ = guardian.process.kill();
+        let _ = guardian.process.wait();
+
+        assert!(stop.is_ok());
+        assert!(restart_while_restoring.is_ok());
+        assert!(restart_after_deadline.is_err());
+        assert_eq!(tracked_pid, pid);
+        assert!(pipe_closed && still_restoring);
+    }
 }

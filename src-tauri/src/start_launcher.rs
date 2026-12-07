@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serialize};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     ffi::OsString,
     os::windows::{ffi::OsStringExt, process::CommandExt},
     path::PathBuf,
@@ -78,7 +78,7 @@ pub(crate) struct StartApps {
 #[derive(Default)]
 struct StartCatalog {
     apps: Option<(Instant, Vec<StartApp>)>,
-    icons: HashMap<String, Option<String>>,
+    icons: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -1067,7 +1067,7 @@ pub async fn read_start_icons(
         let catalog = state.catalog.lock().map_err(|error| error.to_string())?;
         for id in ids.into_iter().take(24) {
             if let Some(icon) = catalog.icons.get(&id) {
-                cached.insert(id, icon.clone());
+                cached.insert(id, Some(icon.clone()));
             } else if let Some(app) = catalog
                 .apps
                 .as_ref()
@@ -1089,10 +1089,37 @@ pub async fn read_start_icons(
         })
         .await?;
         let mut catalog = state.catalog.lock().map_err(|error| error.to_string())?;
-        catalog.icons.extend(loaded.clone());
-        cached.extend(loaded);
+        for (id, icon) in loaded {
+            let icon = match catalog.icons.entry(id.clone()) {
+                Entry::Occupied(entry) => Some(entry.get().clone()),
+                Entry::Vacant(entry) => icon.map(|icon| entry.insert(icon).clone()),
+            };
+            cached.insert(id, icon);
+        }
     }
     Ok(cached)
+}
+
+#[tauri::command]
+pub async fn refresh_start_app_icon(
+    source: WebviewWindow,
+    state: State<'_, StartApps>,
+    id: String,
+) -> Result<String, String> {
+    start_is_open(&source)?;
+    let target = start_target(&state, &id)?;
+    let icon = shell_worker(move || {
+        unsafe { shell_item_icon(target.as_ptr().cast()) }
+            .ok_or_else(|| "Windows couldn’t load this app’s icon.".into())
+    })
+    .await?;
+    state
+        .catalog
+        .lock()
+        .map_err(|error| error.to_string())?
+        .icons
+        .insert(id, icon.clone());
+    Ok(icon)
 }
 
 fn launch_shell_app(target: &[u8]) -> Result<(), String> {

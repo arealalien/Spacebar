@@ -259,6 +259,29 @@ impl Item {
     pub(crate) fn app_id(&self) -> Option<&str> {
         self.app_id.as_deref().filter(|_| self.kind == Kind::App)
     }
+
+    pub(crate) fn replace_folder_app_icon(
+        items: &mut [Self],
+        id: &str,
+        app_id: &str,
+        icon: &str,
+    ) -> Result<bool, String> {
+        let mut found = false;
+        let mut changed = false;
+        Self::visit_mut(items, &mut |item| {
+            if item.id == id && item.app_id() == Some(app_id) {
+                found = true;
+                if item.icon.as_deref() != Some(icon) {
+                    item.icon = Some(icon.to_owned());
+                    changed = true;
+                }
+            }
+            Ok::<(), String>(())
+        })?;
+        found
+            .then_some(changed)
+            .ok_or_else(|| "This app is no longer in the folder.".into())
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -316,6 +339,34 @@ fn widget_entries(items: &[Item]) -> impl Iterator<Item = (&Item, Option<Kind>)>
                 .chain(child.children.iter().map(move |entry| (entry, Some(child.kind))))
         }))
     })
+}
+
+fn folder_app<'a>(items: &'a [Item], id: &str) -> Result<&'a Item, String> {
+    widget_entries(items)
+        .find_map(|(item, _)| (item.kind == Kind::App && item.id == id).then_some(item))
+        .ok_or_else(|| "This app is no longer in the folder.".into())
+}
+
+fn local_app_launcher(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+pub(crate) fn folder_app_icon_path(
+    items: &[Item],
+    id: &str,
+    app_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let item = folder_app(items, id)?;
+    if item.app_id() != Some(app_id) {
+        return Err("This app is no longer in the folder.".into());
+    }
+    Ok(item
+        .launch_path
+        .as_deref()
+        .filter(|path| local_app_launcher(path))
+        .map(Path::to_owned))
 }
 
 pub(crate) fn is_image_widget(items: &[Item], id: &str) -> bool {
@@ -858,6 +909,7 @@ pub fn open_folder(
         let _ = close_folder(app, folder);
         return Err(error.to_string());
     }
+    let _ = app.emit_to("folder", "surface-revealed", ());
     Ok(())
 }
 
@@ -868,33 +920,26 @@ pub fn launch_folder_app(
     id: String,
     new_window: Option<bool>,
 ) -> Result<(), String> {
-    let entry = widget_entries(&store.widgets()?.items)
-        .find_map(|(item, _)| (item.kind == Kind::App && item.id == id).then(|| item.clone()))
-        .ok_or("This app is no longer in the folder.")?;
-    let app_id = entry.app_id.ok_or("This app could not be identified.")?;
+    let layout = store.widgets()?;
+    let entry = folder_app(&layout.items, &id)?;
+    let app_id = entry.app_id.as_deref().ok_or("This app could not be identified.")?;
     if app_id == apps::SETTINGS_APP_ID {
         return crate::desktop::open_settings(app, None);
     }
     let catalog = app.state::<AppCatalog>();
-    if catalog.contains(&app_id) {
+    if catalog.contains(app_id) {
         return if new_window == Some(true) {
-            apps::launch_app(app.clone(), catalog, app_id)
+            apps::launch_app(app.clone(), catalog, app_id.to_owned())
         } else {
-            apps::activate_app(app.clone(), catalog, app_id, None)
+            apps::activate_app(app.clone(), catalog, app_id.to_owned(), None)
         };
     }
     let path = entry
         .launch_path
-        .filter(|path| {
-            path.is_absolute()
-                && path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        })
+        .as_deref()
+        .filter(|path| local_app_launcher(path))
         .ok_or("This app is closed and its launcher is unavailable.")?;
-    if apps::launch_file(&path, None) {
+    if apps::launch_file(path, None) {
         Ok(())
     } else {
         Err("Windows couldn’t launch this app.".into())

@@ -5,7 +5,7 @@ import { AppIcon } from './AppIcon';
 import { StartAppMenu, type StartAppMenuTarget } from './StartAppMenu';
 import { StartShortcuts } from './StartShortcuts';
 import { StartWidgetPicker, StartWidgets } from './StartWidgets';
-import { useStartApps, useStartIcons, type StartApp } from './startAppCatalog';
+import { refreshStartAppIcon, useStartApps, useStartIcons, type StartApp } from './startAppCatalog';
 import { defaultFullScreenWidgets, defaultStartWidgets, useStartReorder, type StartLayoutEdit, type StartPickerPlacement, type StartPreferences, type StartShortcut } from './startLayout';
 import { useStartWidgetGrid } from './useStartWidgetGrid';
 
@@ -469,6 +469,10 @@ export function StartLauncher({ fullScreen, onClose, onError, decoration, error 
       onAddToFolder={(folderId) => {
         dismissMenu(true);
         setMembership(folderId, menu.app.id, true);
+      }}
+      onRefreshIcon={() => {
+        dismissMenu(true);
+        void refreshStartAppIcon(menu.app.id).catch(onError);
       }}
       onCommand={(session, command) => {
         dismissMenu(true);

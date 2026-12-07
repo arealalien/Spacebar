@@ -6,15 +6,14 @@ use crate::{
 use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
-    path::Path,
     ptr::null_mut,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use windows::{
-    core::{w, Interface, PCWSTR},
+    core::{w, Interface, BSTR, PCWSTR},
     Win32::{
         System::Com::{
             CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -23,10 +22,13 @@ use windows::{
             Accessibility::{
                 AutomationElementMode_None, CUIAutomation, CUIAutomation8, IUIAutomation,
                 IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
-                IUIAutomationElement6, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+                IUIAutomationElement6, IUIAutomationLegacyIAccessiblePattern,
+                TreeScope_Descendants, UIA_AutomationIdPropertyId,
                 UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
                 UIA_ControlTypePropertyId, UIA_FullDescriptionPropertyId, UIA_HelpTextPropertyId,
-                UIA_ItemStatusPropertyId, UIA_NamePropertyId,
+                UIA_ItemStatusPropertyId, UIA_LegacyIAccessibleDescriptionPropertyId,
+                UIA_LegacyIAccessiblePatternId,
+                UIA_NamePropertyId,
             },
             WindowsAndMessaging::{FindWindowExW, FindWindowW},
         },
@@ -50,7 +52,10 @@ pub struct TaskbarSnapshot {
     pub buttons: Vec<TaskbarButton>,
     pub notifications: Arc<Notifications>,
     favorites: Arc<[u8]>,
+    last_live_buttons: Option<Instant>,
 }
+
+const BADGE_GRACE: Duration = Duration::from_secs(6);
 
 pub struct TaskbarOrder(Mutex<TaskbarSnapshot>);
 
@@ -108,6 +113,31 @@ fn read_favorites() -> Vec<u8> {
 }
 
 impl TaskbarSnapshot {
+    fn update_buttons(&mut self, buttons: Vec<TaskbarButton>, badges: bool, now: Instant) -> bool {
+        if !buttons.is_empty() {
+            self.last_live_buttons = Some(now);
+            if buttons == self.buttons {
+                return false;
+            }
+            self.buttons = buttons;
+            return true;
+        }
+
+        // A busy or restarting Explorer can temporarily return no buttons.
+        if badges
+            && self
+                .last_live_buttons
+                .is_some_and(|last| now.duration_since(last) < BADGE_GRACE)
+        {
+            return false;
+        }
+        let mut changed = false;
+        for button in &mut self.buttons {
+            changed |= button.notification.take().is_some();
+        }
+        changed
+    }
+
     pub fn favorite_rank(&self, file_name: &OsStr) -> Option<usize> {
         if self.favorites.is_empty() {
             return None;
@@ -159,9 +189,11 @@ fn read_buttons(
                 UIA_ItemStatusPropertyId,
                 UIA_FullDescriptionPropertyId,
                 UIA_HelpTextPropertyId,
+                UIA_LegacyIAccessibleDescriptionPropertyId,
             ] {
                 let _ = cache.AddProperty(property);
             }
+            let _ = cache.AddPattern(UIA_LegacyIAccessiblePatternId);
         }
         let condition = automation.CreateTrueCondition()?;
         let mut taskbars = vec![FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())?];
@@ -280,7 +312,9 @@ fn read_surface(
             }
             let identity = if app_id {
                 identity[6..].trim().to_lowercase()
-            } else if identity.contains(['!', '\\']) {
+            } else if identity.contains(['!', '\\'])
+                || MessagingApp::from_identity(identity).is_some()
+            {
                 identity.to_lowercase()
             } else {
                 String::new()
@@ -293,6 +327,15 @@ fn read_surface(
                     element
                         .cast::<IUIAutomationElement6>()
                         .and_then(|element| element.CachedFullDescription()),
+                    if is_teams_button(&identity, &name) {
+                        element
+                            .GetCachedPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                                UIA_LegacyIAccessiblePatternId,
+                            )
+                            .and_then(|pattern| pattern.CachedDescription())
+                    } else {
+                        Ok(BSTR::new())
+                    },
                 ];
                 button_notification(&identity, &name, &descriptions.map(|value| {
                     value.unwrap_or_default().to_string()
@@ -314,13 +357,23 @@ fn read_surface(
     }
 }
 
+fn is_teams_button(identity: &str, name: &str) -> bool {
+    match MessagingApp::from_identity(identity) {
+        Some(app) => app.is_teams(),
+        None if identity.is_empty() => {
+            let name = name
+                .split([',', '(', '–', '—'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            name.eq_ignore_ascii_case("Microsoft Teams") || name.eq_ignore_ascii_case("Teams")
+        }
+        None => false,
+    }
+}
+
 fn button_notification(identity: &str, name: &str, descriptions: &[String]) -> Option<BadgeSignal> {
-    let app = MessagingApp::from_identity(identity).or_else(|| {
-        Path::new(identity)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(MessagingApp::from_executable)
-    });
+    let app = MessagingApp::from_identity(identity);
     if app.is_some_and(MessagingApp::is_discord) {
         // Explorer exposes Discord's overlay description in HelpText. Use it before
         // generic badge text, where a description such as "0 notifications" means clear.
@@ -331,11 +384,29 @@ fn button_notification(identity: &str, name: &str, descriptions: &[String]) -> O
             return Some(overlay);
         }
     }
+    let name_status = name.split_once([',', '(', '–', '—']).map(|(_, status)| status);
+    if is_teams_button(identity, name) {
+        let overlay = descriptions
+            .iter()
+            .filter_map(|description| BadgeSignal::from_teams_overlay(description))
+            .max_by_key(|signal| signal.rank());
+        let title = name_status.and_then(BadgeSignal::from_teams_description);
+        if overlay
+            .and_then(BadgeSignal::notification)
+            .is_some_and(|badge| !badge.has_count())
+            && title
+                .and_then(BadgeSignal::notification)
+                .is_some_and(|badge| badge.has_count())
+        {
+            return title;
+        }
+        return overlay.or(title);
+    }
     descriptions
         .iter()
         .map(String::as_str)
         // Some Explorer versions put the badge in the accessible button name.
-        .chain(name.split_once([',', '(', '–', '—']).map(|(_, status)| status))
+        .chain(name_status)
         .filter_map(BadgeSignal::from_description)
         .max_by_key(|signal| signal.rank())
 }
@@ -359,8 +430,9 @@ pub fn watch(app: AppHandle) {
         }
         let order = app.state::<TaskbarOrder>();
         loop {
-            let badges =
-                app.state::<DockStore>().current().notification_badges != NotificationBadges::None;
+            let settings = app.state::<DockStore>().current();
+            let badges = settings.notification_badges != NotificationBadges::None
+                || settings.notification_bounce;
             let notifications = if badges {
                 notifications::read()
             } else {
@@ -385,14 +457,7 @@ pub fn watch(app: AppHandle) {
             let favorites = read_favorites();
             let mut changed = false;
             if let Ok(mut snapshot) = order.0.lock() {
-                if buttons.is_empty() {
-                    for button in &mut snapshot.buttons {
-                        changed |= button.notification.take().is_some();
-                    }
-                } else if buttons != snapshot.buttons {
-                    snapshot.buttons = buttons;
-                    changed = true;
-                }
+                changed = snapshot.update_buttons(buttons, badges, Instant::now());
                 if !favorites.is_empty() && snapshot.favorites.as_ref() != favorites.as_slice() {
                     changed = true;
                     snapshot.favorites = favorites.into();
@@ -459,6 +524,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_taskbar_samples_keep_badges_until_the_grace_period_expires() {
+        let now = Instant::now();
+        let mut snapshot = TaskbarSnapshot::default();
+        let button = TaskbarButton {
+            name: "Discord".into(),
+            identity: "discord".into(),
+            notification: BadgeSignal::from_discord_overlay("0 notifications"),
+        };
+        assert!(button.notification.is_some());
+        assert!(snapshot.update_buttons(vec![button.clone()], true, now));
+        assert!(!snapshot.update_buttons(Vec::new(), true, now + Duration::from_secs(2)));
+        assert!(snapshot.buttons[0].notification.is_some());
+        assert!(snapshot.update_buttons(Vec::new(), true, now + BADGE_GRACE));
+        assert!(snapshot.buttons[0].notification.is_none());
+
+        assert!(snapshot.update_buttons(vec![button], true, now + BADGE_GRACE));
+        assert!(snapshot.update_buttons(Vec::new(), false, now + BADGE_GRACE));
+        assert!(snapshot.buttons[0].notification.is_none());
+    }
+
+    #[test]
     fn prefers_discord_overlay_over_generic_taskbar_text() {
         let identity = "com.squirrel.discord.discord";
         let name = "Discord - 2 vinduer kjører festet";
@@ -479,6 +565,31 @@ mod tests {
             ),
             Some(BadgeSignal::Clear)
         );
+    }
+
+    #[test]
+    fn reads_teams_overlay_counts_and_qualifies_taskbar_name_fallback() {
+        let identity = "msteams_8wekyb3d8bbwe!msteams";
+        let name = "Microsoft Teams, 2 running windows";
+        assert_eq!(
+            button_notification(identity, name, &["Available".into(), "3".into()]),
+            BadgeSignal::from_description("3 notifications")
+        );
+        assert_eq!(
+            button_notification("", "Microsoft Teams, 2 running windows, 9+ unseen activities", &[]),
+            BadgeSignal::from_description("9+ notifications")
+        );
+        assert_eq!(
+            button_notification(
+                identity,
+                "Microsoft Teams, 4 unseen activities",
+                &["New activity".into()],
+            ),
+            BadgeSignal::from_description("4 notifications")
+        );
+        assert_eq!(button_notification(identity, name, &["Busy".into()]), None);
+        assert_eq!(button_notification("other.app", name, &["3".into()]), None);
+        assert_eq!(button_notification(identity, "Microsoft Teams - 2", &[]), None);
     }
 
     #[test]

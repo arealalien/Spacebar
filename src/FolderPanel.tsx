@@ -3,7 +3,8 @@ import { listen } from '@tauri-apps/api/event';
 import { ArrowUpFromLine, FolderOpen, Plus } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { AppIcon, appIconStyle, DockAppIcon, NotificationBadge, notificationLabel } from './AppIcon';
-import { appMenuTarget, middleClick, openDockMenu, widgetMenuTarget } from './DockOverlays';
+import { appMenuTarget, openDockMenu, widgetMenuTarget } from './dockMenu';
+import { middleClick } from './middleClick';
 import { SurfaceSnow } from './SurfaceSnow';
 import { WidgetFace } from './WidgetFaces';
 import { useDockApps } from './useDockApps';
@@ -20,6 +21,7 @@ function FolderEntry({ item, apps, ungroupedApps, settings, onError }: {
   const drag = useWidgetDrag({ type: 'item', id: item.id });
   const app = item.kind === 'app' ? apps.find((app) => app.id === item.appId) : undefined;
   const name = app?.name ?? item.name ?? widgetNames[item.kind as WidgetKind] ?? 'App';
+  const appEntry = { ...app, id: app?.id ?? item.appId ?? '', name, icon: app?.icon ?? item.icon };
   const imageRatio = item.image?.crop.ratio ?? 1;
   const wide = item.kind !== 'app' && (widgetCatalog[item.kind].width >= 140 || item.kind === 'apps' || imageRatio > 1);
   const scale = widgetScale(item.size);
@@ -29,13 +31,13 @@ function FolderEntry({ item, apps, ungroupedApps, settings, onError }: {
     '--image-ratio': imageRatio,
   } as CSSProperties;
   return <div className={`folder-entry folder-entry-${item.kind}${wide ? ' folder-entry-wide' : ''}`} {...drag} onContextMenu={(event) => openDockMenu(event,
-    item.kind === 'app' ? appMenuTarget(app ?? { id: item.appId ?? '', name, icon: item.icon }, item.id) : widgetMenuTarget(item), onError)}>
+    item.kind === 'app' ? appMenuTarget(appEntry, item.id) : widgetMenuTarget(item), onError)}>
     <div className="folder-entry-face" style={faceStyle}
       data-square={item.kind !== 'app' && item.kind !== 'apps' && item.kind !== 'image' && widgetCatalog[item.kind].width === 0}
       {...widgetAppearance(item)}>
       {item.kind === 'app' ? <button className="folder-app" aria-label={`Open ${notificationLabel(name, app?.notification, badgeMode)}`} title={name} onClick={() => void invoke('launch_folder_app', { id: item.id }).catch(onError)}
         {...middleClick(() => void invoke('launch_folder_app', { id: item.id, newWindow: true }).catch(onError))}>
-        <DockAppIcon app={app ?? { id: item.appId ?? '', icon: item.icon }} />
+        <DockAppIcon app={appEntry} />
         <NotificationBadge notification={app?.notification} mode={badgeMode} />
         {settings.indicators && app?.windows.length ? <span className={`running-dot ${app.active ? 'active' : ''}`} /> : null}
       </button> : item.kind === 'apps' ? <div className="folder-app-row" aria-label="App icons">

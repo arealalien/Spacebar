@@ -409,6 +409,7 @@ mod tests {
         let store = DockStore {
             data: Mutex::new(data),
             path: temp.path().join("dock.json"),
+            load_error: None,
         };
         let assets = temp.path().join("recipient-images");
         let list = file.import(&store, assets.clone()).unwrap();
@@ -458,6 +459,7 @@ mod tests {
         let store = DockStore {
             data: Mutex::new(DockData::default()),
             path: temp.path().join("dock.json"),
+            load_error: None,
         };
         let assets = temp.path().join("images");
         assert!(file.import(&store, assets.clone()).is_err());

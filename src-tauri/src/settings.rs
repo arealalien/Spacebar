@@ -232,6 +232,7 @@ pub struct Settings {
     pub(crate) preview_display: PreviewDisplay,
     indicators: bool,
     pub(crate) notification_badges: NotificationBadges,
+    pub(crate) notification_bounce: bool,
     pub(crate) material: Material,
     spotify_frosted: bool,
     pub(crate) dock_snow: bool,
@@ -273,6 +274,7 @@ impl Default for Settings {
             preview_display: PreviewDisplay::Window,
             indicators: true,
             notification_badges: NotificationBadges::Dot,
+            notification_bounce: false,
             material: Material::Tinted,
             spotify_frosted: true,
             dock_snow: false,
@@ -407,16 +409,18 @@ mod tests {
         let old: Settings = serde_json::from_slice(br#"{"material":"glass","offset":36}"#).unwrap();
         assert!(matches!(old.material, Material::Tinted));
         assert!(matches!(old.notification_badges, NotificationBadges::Dot));
+        assert!(!old.notification_bounce);
         assert_eq!(old.preview_display, PreviewDisplay::Window);
         assert_eq!(old.offset, 36);
         let custom: Settings = serde_json::from_slice(
-            br##"{"material":"glass","tintColor":"#48A0D5","accent":"mint"}"##,
+            br##"{"material":"glass","tintColor":"#48A0D5","accent":"mint","notificationBounce":true}"##,
         )
         .unwrap();
         let saved = serde_json::to_value(custom).unwrap();
         assert_eq!(saved["material"], "tinted");
         assert_eq!(saved["tintColor"], "#48a0d5");
         assert_eq!(saved["accent"], "green");
+        assert_eq!(saved["notificationBounce"], true);
         let invalid: Settings =
             serde_json::from_slice(br#"{"material":"clear","tintColor":42,"offset":18}"#).unwrap();
         assert!(matches!(invalid.material, Material::Clear));

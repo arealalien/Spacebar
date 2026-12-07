@@ -27,6 +27,13 @@ function publishIcons() {
 
 function getIconRevision() { return iconRevision; }
 
+export async function refreshStartAppIcon(id: string) {
+  const icon = await invoke<string>('refresh_start_app_icon', { id });
+  loadedIcons.set(id, icon);
+  failedIcons.delete(id);
+  publishIcons();
+}
+
 export function useStartApps() {
   const [apps, setApps] = useState(lastApps);
   const [error, setError] = useState('');
@@ -86,10 +93,16 @@ export function useStartIcons(list: RefObject<HTMLDivElement | null>, visibleApp
           for (const id of batch) loadingIcons.add(id);
           try {
             const icons = await invoke<Record<string, string | null>>('read_start_icons', { ids: batch });
-            for (const id of batch) loadedIcons.set(id, icons[id] ?? null);
+            for (const id of batch) {
+              if (loadedIcons.has(id)) continue;
+              const icon = icons[id] ?? null;
+              loadedIcons.set(id, icon);
+              if (!icon) failedIcons.add(id);
+            }
           } catch {
             // Show the fallback after a failed request and retry when the catalog refreshes.
             for (const id of batch) {
+              if (loadedIcons.has(id)) continue;
               loadedIcons.set(id, null);
               failedIcons.add(id);
             }

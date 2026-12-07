@@ -135,18 +135,13 @@ enum WinTap {
     Captured,
 }
 
-fn windows_tap(
-    enabled: bool,
-    replacing: bool,
-    can_replay: impl FnOnce() -> Option<bool>,
-) -> WinTap {
+fn windows_tap(enabled: bool, can_replay: impl FnOnce() -> Option<bool>) -> WinTap {
     if !enabled {
         WinTap::Native
-    } else if replacing || can_replay() == Some(true) {
-        // In replacement mode, keep both transitions of a bare tap away from Explorer.
+    } else if can_replay() == Some(true) {
         WinTap::Captured
     } else {
-        // Keep physical Windows shortcuts in apps where input replay is blocked.
+        // Preserve physical shortcuts until replay is known to work for this foreground app.
         WinTap::Forwarded
     }
 }
@@ -564,11 +559,7 @@ unsafe extern "system" fn observe_windows_key(code: i32, message: WPARAM, data: 
                 wake_watcher();
             }
             let tap = if down && windows_key && gesture.down == 0 && modifiers.none() {
-                Some(windows_tap(
-                    enabled,
-                    replacing_windows_start(),
-                    can_replay_in_foreground,
-                ))
+                Some(windows_tap(enabled, can_replay_in_foreground))
             } else {
                 None
             };
@@ -736,23 +727,20 @@ mod tests {
     }
 
     #[test]
-    fn replacement_captures_the_tap_even_when_replaying_input_is_unavailable() {
+    fn elevated_foreground_preserves_physical_windows_shortcuts() {
         let mut key = WindowsKey::default();
-        let tap = windows_tap(true, true, || Some(false));
-        assert_eq!(tap, WinTap::Captured);
-        assert_eq!(key.observe(VK_LWIN, true, Some(tap)), WinEvent::Consume);
-        assert_eq!(key.observe(VK_LWIN, false, None), WinEvent::Tap(tap));
-        assert_eq!(
-            windows_tap(true, false, || Some(false)),
-            WinTap::Forwarded
-        );
+        let tap = windows_tap(true, || Some(false));
+        assert_eq!(tap, WinTap::Forwarded);
+        assert_eq!(key.observe(VK_LWIN, true, Some(tap)), WinEvent::Pass);
+        assert_eq!(key.observe(b'E' as u16, true, None), WinEvent::Pass);
+        assert_eq!(key.observe(VK_LWIN, false, None), WinEvent::Pass);
     }
 
     #[test]
-    fn replacement_captures_taps_during_unresolved_foreground_changes() {
-        assert_eq!(windows_tap(true, true, || None), WinTap::Captured);
-        assert_eq!(windows_tap(true, false, || None), WinTap::Forwarded);
-        assert_eq!(windows_tap(false, false, || None), WinTap::Native);
+    fn captures_taps_when_foreground_replay_is_available() {
+        assert_eq!(windows_tap(true, || Some(true)), WinTap::Captured);
+        assert_eq!(windows_tap(true, || None), WinTap::Forwarded);
+        assert_eq!(windows_tap(false, || None), WinTap::Native);
     }
 
     #[test]

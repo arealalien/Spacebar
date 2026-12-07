@@ -1,53 +1,21 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Check, CircleMinus, Image as ImageIcon, LayoutGrid, LogOut, Pin, Settings2, Square, SquareX, X } from 'lucide-react';
-import { useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
-import { AppIcon, appIconStyle, DockAppIcon } from './AppIcon';
+import { Check, CircleMinus, Image as ImageIcon, LayoutGrid, LogOut, Pin, RotateCw, Settings2, Square, SquareX, X } from 'lucide-react';
+import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { AppIcon } from './AppIcon';
 import { ColorPicker } from './ColorPicker';
 import { useDockAppearance } from './dockAppearance';
+import type { MenuTarget } from './dockMenu';
 import { SurfaceSnow } from './SurfaceSnow';
-import { WidgetSpecimen } from './WidgetFaces';
-import { useDockApps } from './useDockApps';
 import { useSurfacePayload } from './useSurfacePayload';
-import { defaults, normalizeHexColor, type DockApp, type Settings } from './model';
+import { defaults, normalizeHexColor, type Settings } from './model';
 import { isClockKind, isWidgetContainer, widgetCatalog } from './widgetCatalog';
 import {
-  allWidgets, audioDefaults, clockShowsDate, containerLayout, defaultSpacerSize, dockPopupAnchor, editWidgets, hasWidgetSurface, maxSpacerSize,
-  maxChildPadding, maxChildSpacing, minSpacerSize, placeWidget, removeWidget, resizeSpacer, rowApps, setContainerLayout, setWidgetColor,
+  allWidgets, audioDefaults, clockShowsDate, containerLayout, defaultSpacerSize, editWidgets, hasWidgetSurface, maxSpacerSize,
+  maxChildPadding, maxChildSpacing, minSpacerSize, placeWidget, removeWidget, resizeSpacer, setContainerLayout, setWidgetColor,
   setAudioOption, setClockOption, setWidgetSize, supportsWidgetSize, supportsWidgetSurface, toggleWidgetPadding, toggleWidgetSurface,
-  useWidgets, widgetAppearance, widgetColorOptions, widgetColorStyle, widgetColorValue, widgetNames,
-  type AudioVisualizerOptions, type ClockFormat, type WidgetDragSource, type WidgetItem, type WidgetKind, type WidgetSize,
+  useWidgets, widgetColorOptions, widgetColorValue, widgetNames,
+  type AudioVisualizerOptions, type ClockFormat, type WidgetKind, type WidgetSize,
 } from './widgets';
-export { dockPopupAnchor } from './widgets';
-
-type MenuTarget = { type: 'dock' } | { type: 'app'; id: string; name: string; icon?: string; pinned: boolean; can_pin: boolean; folder_entry_id?: string; running?: boolean; can_end_task?: boolean }
-  | { type: 'widget'; id: string; name: string; kind: WidgetItem['kind'] };
-
-export function appMenuTarget(app: Pick<DockApp, 'id' | 'name' | 'icon' | 'pinned' | 'launchPath'>, folderEntryId?: string): MenuTarget {
-  return { type: 'app', id: app.id, name: app.name, icon: app.icon, pinned: !!app.pinned, can_pin: !!app.launchPath, folder_entry_id: folderEntryId };
-}
-
-export function widgetMenuTarget(item: WidgetItem): MenuTarget {
-  return { type: 'widget', id: item.id, name: item.name ?? widgetNames[item.kind as WidgetKind], kind: item.kind };
-}
-
-export function openDockMenu(event: MouseEvent<HTMLElement>, target: MenuTarget, onError: (error: unknown) => void) {
-  event.preventDefault();
-  event.stopPropagation();
-  void invoke('open_context_menu', { target, anchor: dockPopupAnchor(event.currentTarget) }).catch(onError);
-}
-
-export function middleClick(action: () => void) {
-  return {
-    onMouseDown(event: MouseEvent<HTMLButtonElement>) {
-      if (event.button === 1) event.preventDefault();
-    },
-    onAuxClick(event: MouseEvent<HTMLButtonElement>) {
-      if (event.button !== 1) return;
-      event.preventDefault();
-      action();
-    },
-  };
-}
 
 const sizeLabels: Record<WidgetSize, string> = { small: 'Small', normal: 'Normal', large: 'Large' };
 const clockFormats: Record<ClockFormat, string> = { system: 'System', '12h': 'AM/PM', '24h': '24-hour' };
@@ -100,7 +68,6 @@ function WidgetColorControls({ name, label, defaultColor, color, onChange }: {
     {invalid && <span id={errorId} role="alert">Enter a 3- or 6-digit hex color.</span>}
   </form>;
 }
-
 export function DockContextMenu() {
   const target = useSurfacePayload<MenuTarget>('context-menu-opened', 'read_context_menu');
   const settings = useSurfacePayload<Settings>('settings-changed', 'read_settings');
@@ -229,6 +196,10 @@ export function DockContextMenu() {
     </form>}
     {widget && parent && <button type="button" onClick={() => void run(() => editWidgets((items) => placeWidget(items, { type: 'item', id: widget.id }, { before: parent.id })))}>Move to dock</button>}
     {widgetTarget && <button type="button" className="context-danger" onClick={() => void run(() => editWidgets((items) => removeWidget(items, widgetTarget.id)))}><CircleMinus size={15} />{container ? 'Ungroup widgets' : 'Remove widget'}</button>}
+    {target.type === 'app' && <button type="button" role="menuitem"
+      onClick={() => void run(() => invoke('refresh_dock_app_icon', { id: target.id, folderEntryId: target.folder_entry_id }))}>
+      <RotateCw size={15} />Refresh icon
+    </button>}
     {target.type === 'app' && (target.pinned || target.can_pin) && <button type="button" role="menuitem" onClick={() => void run(() => invoke('set_app_pinned', { id: target.id, pinned: !target.pinned }))}>
       {target.pinned ? <CircleMinus size={15} /> : <Pin size={15} />}{target.pinned ? 'Unpin from dock' : 'Pin to dock'}
     </button>}
@@ -244,20 +215,4 @@ export function DockContextMenu() {
     </div> : <button type="button" className="context-quit" role={actionRole} onClick={() => void run(() => invoke('quit_spacebar'), false)}><LogOut size={15} />Quit Spacebar</button>}
     {error && <p className="context-error" role="alert">{error}</p>}
   </main>;
-}
-
-export function DragPreview() {
-  const source = useSurfacePayload<WidgetDragSource>('drag-preview', 'read_drag_preview');
-  const settings = useSurfacePayload<Settings>('settings-changed', 'read_settings') ?? defaults;
-  const { tint, material, ...appearance } = useDockAppearance(settings, !!source);
-  const { items } = useWidgets();
-  const item = source?.type === 'item' ? allWidgets(items).find((item) => item.id === source.id) : undefined;
-  const kind = source?.type === 'new' ? source.kind : item?.kind;
-  const { apps } = useDockApps(kind === 'apps');
-  if (!source) return null;
-  const app = source.type === 'app' ? source.app : item?.kind === 'app' ? { id: item.appId ?? '', icon: item.icon } : undefined;
-  return <div className={`drag-preview${app ? ' drag-preview-app' : ''}`} data-material={material} {...appearance} aria-hidden="true"
-    style={{ ...widgetColorStyle(item), ...appIconStyle(settings), '--dock-tint': tint } as CSSProperties} {...(item && widgetAppearance(item))}>
-    {app ? <DockAppIcon app={app} /> : kind && kind !== 'app' && <WidgetSpecimen kind={kind} apps={kind === 'apps' ? rowApps(apps, items) : apps} item={item} live />}
-  </div>;
 }

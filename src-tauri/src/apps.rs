@@ -4,6 +4,7 @@ use crate::{
     notifications::{current_filetime, AppNotification, BadgeSignal, MessagingApp, Notifications},
     settings::save_json,
     taskbar::{TaskbarOrder, TaskbarSnapshot},
+    widgets::folder_app_icon_path,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -13,10 +14,15 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{
+    async_runtime::Mutex as AsyncMutex, AppHandle, Emitter, Listener, Manager, State, WebviewWindow,
+};
 use windows::{
     core::{Interface, GUID, PCWSTR},
     Win32::{
@@ -48,8 +54,8 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{
-            SHDefExtractIconW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_PIDL,
-            SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO,
+            SHDefExtractIconW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON,
+            SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO,
         },
         WindowsAndMessaging::*,
     },
@@ -57,6 +63,7 @@ use windows_sys::Win32::{
 
 pub(crate) const SETTINGS_APP_ID: &str = "spacebar:settings";
 const STEAM_CLIENT_MODEL_ID: &str = "valve.steam.client";
+const APP_REFRESH_INTERVAL: Duration = Duration::from_millis(750);
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct WindowInfo {
@@ -128,7 +135,7 @@ impl AppWindowActions {
     }
 
     fn processes(&self, catalog: &AppCatalog) -> Result<Vec<Process>, String> {
-        let data = catalog.0.lock().map_err(|error| error.to_string())?;
+        let apps = catalog.apps()?;
         let mut seen = HashSet::new();
         let mut processes = Vec::new();
         for window in self
@@ -140,7 +147,7 @@ impl AppWindowActions {
                 continue;
             }
             if window.pid == std::process::id()
-                || data.apps.iter().any(|app| {
+                || apps.iter().any(|app| {
                     app.id != self.id
                         && app
                             .windows
@@ -183,6 +190,8 @@ pub struct DockApp {
     pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     notification: Option<AppNotification>,
+    #[serde(rename = "notificationActivity", skip_serializing_if = "Option::is_none")]
+    notification_activity: Option<i64>,
     #[serde(rename = "launchPath", skip_serializing_if = "Option::is_none")]
     launch_path: Option<PathBuf>,
     #[serde(skip)]
@@ -194,40 +203,64 @@ pub struct DockApp {
 }
 
 #[derive(Default)]
-struct Catalog {
+struct ScanCache {
     pins: Vec<DockApp>,
     scanned_pins: Option<Instant>,
     icons: HashMap<String, Arc<str>>,
-    apps: Vec<DockApp>,
-    revision: u32,
     toast_seen_through: HashMap<String, i64>,
-    preferences: PinPreferences,
+    toast_activity_since: Option<i64>,
+}
+
+#[derive(Default)]
+struct Catalog {
+    apps: Arc<[DockApp]>,
+    revision: u32,
+    preferences: Arc<PinPreferences>,
+    refreshed: Option<(Instant, u64)>,
 }
 
 #[derive(Serialize)]
 pub struct DockAppsSnapshot {
     revision: u32,
-    apps: Vec<DockApp>,
+    apps: Arc<[DockApp]>,
+}
+
+impl DockAppsSnapshot {
+    fn newer_than(self, known_revision: Option<u32>) -> Option<Self> {
+        (known_revision != Some(self.revision)).then_some(self)
+    }
 }
 
 impl Catalog {
-    fn update_apps(
-        &mut self,
-        apps: Vec<DockApp>,
-        known_revision: Option<u32>,
-    ) -> Option<DockAppsSnapshot> {
-        if self.apps != apps {
-            self.apps = apps;
+    fn update_apps(&mut self, apps: Vec<DockApp>) -> DockAppsSnapshot {
+        if self.apps.as_ref() != apps.as_slice() {
+            self.apps = apps.into();
             self.revision = self.revision.wrapping_add(1);
         }
-        (known_revision != Some(self.revision)).then(|| DockAppsSnapshot {
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> DockAppsSnapshot {
+        DockAppsSnapshot {
             revision: self.revision,
             apps: self.apps.clone(),
+        }
+    }
+
+    fn fresh(&self, generation: u64) -> bool {
+        self.refreshed.is_some_and(|(time, last_generation)| {
+            generation == last_generation && time.elapsed() < APP_REFRESH_INTERVAL
         })
     }
 }
 
-pub struct AppCatalog(Mutex<Catalog>, PathBuf);
+pub struct AppCatalog {
+    published: Mutex<Catalog>,
+    scanner: Arc<AsyncMutex<ScanCache>>,
+    generation: Arc<AtomicU64>,
+    pin_path: PathBuf,
+    pin_writer: Mutex<()>,
+}
 
 pub(crate) struct PreviewSource {
     pub(crate) windows: Vec<(WindowInfo, HWND)>,
@@ -284,6 +317,24 @@ impl DockApp {
             return path_id(shortcut);
         }
         self.model_id.clone().unwrap_or_else(|| self.id.clone())
+    }
+
+    fn read_icon(&self) -> Option<String> {
+        self.shortcut
+            .as_deref()
+            .and_then(|path| shortcut_details(path).icon)
+            .or_else(|| {
+                self.launch_path
+                    .as_deref()
+                    .filter(|_| !self.id.starts_with("frame:"))
+                    .and_then(executable_icon)
+            })
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .filter_map(WindowInfo::handle)
+                    .find_map(window_icon)
+            })
     }
 }
 
@@ -536,8 +587,31 @@ pub(crate) fn shell_icon(path: &Path) -> Option<String> {
     unsafe { indexed_icon(path.as_ptr(), 0, true) }
 }
 
+fn executable_icon(path: &Path) -> Option<String> {
+    resource_icon(path, 0).or_else(|| shell_icon(path))
+}
+
+fn settings_icon() -> String {
+    format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(include_bytes!("../icons/icon.png"))
+    )
+}
+
 pub(crate) unsafe fn shell_item_icon(item: *const u16) -> Option<String> {
-    indexed_icon(item, SHGFI_PIDL, false)
+    indexed_icon(item, SHGFI_PIDL, false).or_else(|| {
+        let mut file = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(
+            item,
+            0,
+            &mut file,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        (result != 0)
+            .then(|| owned_icon_data(file.hIcon, FALLBACK_ICON, false))
+            .flatten()
+    })
 }
 
 unsafe fn indexed_icon(item: *const u16, flags: u32, prefer_jumbo: bool) -> Option<String> {
@@ -659,7 +733,7 @@ fn shortcut_details(path: &Path) -> ShortcutDetails {
                 .or_else(|| {
                     target
                         .as_deref()
-                        .and_then(|path| resource_icon(path, 0).or_else(|| shell_icon(path)))
+                        .and_then(executable_icon)
                 })
                 .or_else(|| {
                     let item = link.GetIDList().ok()?;
@@ -754,6 +828,7 @@ fn pinned_apps() -> Vec<DockApp> {
                 active: false,
                 pinned: true,
                 notification: None,
+                notification_activity: None,
                 launch_path: target,
                 shortcut: Some(path),
                 model_id,
@@ -803,39 +878,49 @@ unsafe extern "system" fn collect_window(hwnd: HWND, state: LPARAM) -> i32 {
 
 impl AppCatalog {
     pub fn load(app: &AppHandle) -> tauri::Result<Self> {
-        let path = app.path().app_config_dir()?.join("pins.json");
-        let preferences = fs::read(&path)
+        let pin_path = app.path().app_config_dir()?.join("pins.json");
+        let preferences = fs::read(&pin_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Ok(Self(
-            Mutex::new(Catalog {
+        let generation = Arc::new(AtomicU64::new(0));
+        let changes = generation.clone();
+        app.listen("dock-apps-changed", move |_| {
+            changes.fetch_add(1, Ordering::AcqRel);
+        });
+        Ok(Self {
+            published: Mutex::new(Catalog {
                 preferences,
                 ..Default::default()
             }),
-            path,
-        ))
+            scanner: Arc::default(),
+            generation,
+            pin_path,
+            pin_writer: Mutex::default(),
+        })
+    }
+
+    fn apps(&self) -> Result<Arc<[DockApp]>, String> {
+        self.published
+            .lock()
+            .map(|catalog| catalog.apps.clone())
+            .map_err(|error| error.to_string())
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|catalog| catalog.apps.iter().any(|app| app.id == id))
+        self.apps()
+            .is_ok_and(|apps| apps.iter().any(|app| app.id == id))
     }
 
     pub(crate) fn saved_dock_app_ids(&self) -> Vec<(String, String)> {
-        self.0.lock().map_or_else(
-            |_| Vec::new(),
-            |catalog| {
-                catalog.apps.iter().map(|app| (app.id.clone(), app.order_id())).collect()
-            },
-        )
+        self.apps()
+            .map(|apps| apps.iter().map(|app| (app.id.clone(), app.order_id())).collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn preview_source(&self, app_id: &str) -> Result<PreviewSource, String> {
-        let catalog = self.0.lock().map_err(|error| error.to_string())?;
-        let app = catalog
-            .apps
+        let apps = self.apps()?;
+        let app = apps
             .iter()
             .find(|app| app.id == app_id)
             .ok_or("This app is no longer in the dock.")?;
@@ -856,7 +941,7 @@ impl AppCatalog {
         let executable = app.launch_path.as_ref().filter(|path| {
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-                && !catalog.apps.iter().any(|other| {
+                && !apps.iter().any(|other| {
                     other.id != app.id
                         && !other.windows.is_empty()
                         && other
@@ -886,38 +971,77 @@ impl AppCatalog {
         })
     }
 
-    fn refresh(
-        &self,
+    fn fresh_snapshot(&self) -> Result<Option<DockAppsSnapshot>, String> {
+        let published = self.published.lock().map_err(|error| error.to_string())?;
+        let generation = self.generation.load(Ordering::Acquire);
+        Ok(published.fresh(generation).then(|| published.snapshot()))
+    }
+
+    fn refresh(&self, app: &AppHandle, scanner: &mut ScanCache) -> Result<DockAppsSnapshot, String> {
+        loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            let (preferences, previous_apps) = {
+                let published = self.published.lock().map_err(|error| error.to_string())?;
+                (published.preferences.clone(), published.apps.clone())
+            };
+            let taskbar = app.state::<TaskbarOrder>().snapshot();
+            let settings = crate::desktop::window(app, "settings")
+                .and_then(|window| crate::desktop::handle(&window))
+                .ok();
+            let dock = app.state::<DockStore>();
+            let order = dock.app_order();
+            if dock.current().notification_bounce {
+                scanner.toast_activity_since.get_or_insert_with(current_filetime);
+            } else {
+                scanner.toast_activity_since = None;
+            }
+            let apps = scanner.scan(&preferences, &previous_apps, &taskbar, settings, &order);
+            let mut published = self.published.lock().map_err(|error| error.to_string())?;
+            // A pin save can finish while Explorer is being queried. Keep the saved preference.
+            if !Arc::ptr_eq(&published.preferences, &preferences) {
+                continue;
+            }
+            published.refreshed = Some((Instant::now(), generation));
+            return Ok(published.update_apps(apps));
+        }
+    }
+}
+
+impl ScanCache {
+    fn scan(
+        &mut self,
+        preferences: &PinPreferences,
+        previous_apps: &[DockApp],
         taskbar: &TaskbarSnapshot,
         settings: Option<HWND>,
         app_order: &[String],
-        known_revision: Option<u32>,
-    ) -> Result<Option<DockAppsSnapshot>, String> {
+    ) -> Vec<DockApp> {
         let _apartment = ShellApartment::enter();
-        let mut catalog = self.0.lock().map_err(|error| error.to_string())?;
-        if catalog
+        if self
             .scanned_pins
             .is_none_or(|time| time.elapsed() > Duration::from_secs(10))
         {
-            catalog.pins = pinned_apps();
-            catalog.scanned_pins = Some(Instant::now());
+            let mut pins = pinned_apps();
+            for pin in &mut pins {
+                if pin.icon.is_none() {
+                    pin.icon = self.icons.get(&pin.id).cloned();
+                }
+            }
+            self.pins = pins;
+            self.scanned_pins = Some(Instant::now());
         }
-        let mut apps = catalog.pins.clone();
+        let mut apps = self.pins.clone();
         let mut ids = HashSet::new();
         apps.retain(|app| ids.insert(app.id.clone()));
-        let custom = catalog.preferences.added.clone();
+        let custom = &preferences.added;
         for pin in custom.iter().filter(|pin| ids.insert(pin.id.clone())) {
-            let icon = catalog
+            let icon = self
                 .icons
                 .get(&pin.id)
                 .cloned()
-                .or_else(|| {
-                    resource_icon(&pin.path, 0)
-                        .or_else(|| shell_icon(&pin.path))
-                        .map(Arc::from)
-                });
+                .or_else(|| executable_icon(&pin.path).map(Arc::from));
             if let Some(icon) = &icon {
-                catalog.icons.insert(pin.id.clone(), icon.clone());
+                self.icons.insert(pin.id.clone(), icon.clone());
             }
             apps.push(DockApp {
                 id: pin.id.clone(),
@@ -927,6 +1051,7 @@ impl AppCatalog {
                 active: false,
                 pinned: true,
                 notification: None,
+                notification_activity: None,
                 launch_path: Some(pin.path.clone()),
                 shortcut: None,
                 model_id: dock_model_id(pin.model_id.clone(), Some(&pin.path)),
@@ -993,20 +1118,18 @@ impl AppCatalog {
                     })
                 })
                 .unwrap_or_else(|| {
-                    let icon = catalog
+                    let icon = self
                         .icons
                         .get(&id)
                         .cloned()
                         .or_else(|| {
                             path.filter(|_| !host)
-                                .and_then(|path| {
-                                    resource_icon(path, 0).or_else(|| shell_icon(path))
-                                })
+                                .and_then(executable_icon)
                                 .or_else(|| window_icon(hwnd))
                                 .map(Arc::from)
                         });
                     if let Some(icon) = &icon {
-                        catalog.icons.insert(id.clone(), icon.clone());
+                        self.icons.insert(id.clone(), icon.clone());
                     }
                     apps.push(DockApp {
                         id,
@@ -1016,6 +1139,7 @@ impl AppCatalog {
                         active: false,
                         pinned: false,
                         notification: None,
+                        notification_activity: None,
                         launch_path: path.map(Path::to_path_buf),
                         shortcut: None,
                         model_id: model_id.clone(),
@@ -1060,16 +1184,10 @@ impl AppCatalog {
                 entry.windows.push(settings_window);
                 entry.active = hwnd == foreground;
             } else {
-                let icon = catalog
+                let icon = self
                     .icons
                     .entry(SETTINGS_APP_ID.into())
-                    .or_insert_with(|| {
-                        format!(
-                            "data:image/png;base64,{}",
-                            STANDARD.encode(include_bytes!("../icons/icon.png"))
-                        )
-                        .into()
-                    })
+                    .or_insert_with(|| settings_icon().into())
                     .clone();
                 apps.push(DockApp {
                     id: SETTINGS_APP_ID.into(),
@@ -1079,6 +1197,7 @@ impl AppCatalog {
                     active: hwnd == foreground,
                     pinned: false,
                     notification: None,
+                    notification_activity: None,
                     launch_path: None,
                     shortcut: None,
                     model_id: None,
@@ -1086,8 +1205,7 @@ impl AppCatalog {
                 });
             }
         }
-        let previous_order: HashMap<_, _> = catalog
-            .apps
+        let previous_order: HashMap<_, _> = previous_apps
             .iter()
             .enumerate()
             .map(|(index, app)| (app.id.as_str(), index))
@@ -1122,21 +1240,28 @@ impl AppCatalog {
             (3, 0)
         });
         if let Some(app) = apps.iter().find(|app| app.active) {
-            catalog
+            self
                 .toast_seen_through
                 .insert(app.id.clone(), current_filetime());
         }
         for app in &mut apps {
             let messaging_app = app.messaging_app();
+            let seen_through = self
+                .toast_seen_through
+                .get(&app.id)
+                .copied()
+                .unwrap_or_default();
+            if let Some(started) = self.toast_activity_since.filter(|_| !app.active) {
+                app.notification_activity = taskbar
+                    .notifications
+                    .toast_activity(app.notification_ids(), messaging_app)
+                    .filter(|arrival| *arrival > seen_through.max(started))
+                    .map(crate::notifications::filetime_to_unix_millis);
+            }
             let badge = notification_for_app(app, messaging_app, &taskbar.notifications);
             app.notification = match badge {
                 Some(signal) => signal.notification(),
                 None if !app.active => {
-                    let seen_through = catalog
-                        .toast_seen_through
-                        .get(&app.id)
-                        .copied()
-                        .unwrap_or_default();
                     taskbar.notifications.toast_badge(
                         app.notification_ids(),
                         messaging_app,
@@ -1149,19 +1274,19 @@ impl AppCatalog {
         order_by_live_buttons(&mut apps, taskbar);
         order_by_saved_slots(&mut apps, app_order);
         apps.retain_mut(|app| {
-            if catalog.preferences.hidden.contains(&app.id) {
+            if preferences.hidden.contains(&app.id) {
                 app.pinned = false;
                 return !app.windows.is_empty();
             }
             true
         });
-        catalog
+        self
             .icons
             .retain(|id, _| apps.iter().any(|app| &app.id == id));
-        catalog
+        self
             .toast_seen_through
             .retain(|id, _| apps.iter().any(|app| &app.id == id));
-        Ok(catalog.update_apps(apps, known_revision))
+        apps
     }
 }
 
@@ -1229,7 +1354,15 @@ fn order_by_live_buttons(apps: &mut [DockApp], taskbar: &TaskbarSnapshot) {
                 taskbar.notifications.badges.get(&task.identity).copied()
             });
             if let Some(signal) = signal {
-                apps[app].notification = signal.notification();
+                let live = signal.notification();
+                let dock_app = &mut apps[app];
+                // Teams can report a generic activity overlay alongside its numeric badge.
+                let prefer_count = live.is_some_and(|notification| !notification.has_count())
+                    && dock_app.notification.is_some_and(AppNotification::has_count)
+                    && dock_app.messaging_app().is_some_and(MessagingApp::is_teams);
+                if !prefer_count {
+                    dock_app.notification = live;
+                }
             }
             assigned.push((button, app));
         }
@@ -1252,10 +1385,11 @@ fn order_by_live_buttons(apps: &mut [DockApp], taskbar: &TaskbarSnapshot) {
 #[test]
 fn sends_dock_app_snapshots_only_for_new_revisions() {
     let mut catalog = Catalog::default();
-    let initial = catalog.update_apps(Vec::new(), None).unwrap();
+    let initial = catalog.update_apps(Vec::new()).newer_than(None).unwrap();
     assert!(initial.apps.is_empty());
     assert!(catalog
-        .update_apps(Vec::new(), Some(initial.revision))
+        .update_apps(Vec::new())
+        .newer_than(Some(initial.revision))
         .is_none());
 
     let mut app = DockApp {
@@ -1272,28 +1406,44 @@ fn sends_dock_app_snapshots_only_for_new_revisions() {
         active: true,
         pinned: false,
         notification: None,
+        notification_activity: None,
         launch_path: None,
         shortcut: None,
         model_id: None,
         shortcut_exe: None,
     };
     let opened = catalog
-        .update_apps(vec![app.clone()], Some(initial.revision))
+        .update_apps(vec![app.clone()])
+        .newer_than(Some(initial.revision))
         .unwrap();
     assert!(catalog
-        .update_apps(vec![app.clone()], Some(opened.revision))
+        .update_apps(vec![app.clone()])
+        .newer_than(Some(opened.revision))
         .is_none());
     assert_eq!(
-        catalog.update_apps(vec![app.clone()], None).unwrap().revision,
+        catalog.update_apps(vec![app.clone()]).revision,
         opened.revision
     );
 
     app.windows[0].title = "Draft".into();
     let renamed = catalog
-        .update_apps(vec![app], Some(opened.revision))
+        .update_apps(vec![app])
+        .newer_than(Some(opened.revision))
         .unwrap();
     assert_eq!(renamed.apps[0].windows[0].title, "Draft");
     assert_ne!(renamed.revision, opened.revision);
+}
+
+#[cfg(test)]
+#[test]
+fn an_app_catalog_snapshot_expires_or_is_invalidated_by_a_change_event() {
+    let mut catalog = Catalog::default();
+    assert!(!catalog.fresh(0));
+    catalog.refreshed = Some((Instant::now(), 1));
+    assert!(catalog.fresh(1));
+    assert!(!catalog.fresh(2));
+    catalog.refreshed = Some((Instant::now() - APP_REFRESH_INTERVAL, 1));
+    assert!(!catalog.fresh(1));
 }
 
 #[cfg(test)]
@@ -1310,6 +1460,7 @@ fn steam_keeps_its_saved_slot_with_or_without_a_window_id_or_pin() {
             active: false,
             pinned: false,
             notification: None,
+            notification_activity: None,
             launch_path: None,
             shortcut: None,
             model_id: None,
@@ -1339,6 +1490,43 @@ fn steam_keeps_its_saved_slot_with_or_without_a_window_id_or_pin() {
 
 #[cfg(test)]
 #[test]
+fn teams_keeps_a_numeric_badge_until_the_live_overlay_has_a_count_or_clears() {
+    let identity = "msteams_8wekyb3d8bbwe!msteams";
+    let initial = BadgeSignal::from_teams_overlay("3").and_then(BadgeSignal::notification);
+    let mut apps = [DockApp {
+        id: "teams".into(),
+        name: "Microsoft Teams".into(),
+        icon: None,
+        windows: Vec::new(),
+        active: false,
+        pinned: true,
+        notification: initial,
+        notification_activity: Some(1_775_000_000_000),
+        launch_path: None,
+        shortcut: None,
+        model_id: Some(identity.into()),
+        shortcut_exe: None,
+    }];
+    let mut taskbar = TaskbarSnapshot::default();
+    taskbar.buttons.push(crate::taskbar::TaskbarButton {
+        name: "microsoft teams".into(),
+        identity: identity.into(),
+        notification: BadgeSignal::from_teams_overlay("New activity"),
+    });
+    order_by_live_buttons(&mut apps, &taskbar);
+    assert_eq!(apps[0].notification, initial);
+
+    for state in ["4", "No new activity"] {
+        let signal = BadgeSignal::from_teams_overlay(state);
+        taskbar.buttons[0].notification = signal;
+        order_by_live_buttons(&mut apps, &taskbar);
+        assert_eq!(apps[0].notification, signal.and_then(BadgeSignal::notification));
+        assert_eq!(apps[0].notification_activity, Some(1_775_000_000_000));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn live_taskbar_order_takes_priority_over_saved_pin_positions() {
     let mut apps: Vec<_> = [
         ("Browser", "browser"),
@@ -1354,6 +1542,7 @@ fn live_taskbar_order_takes_priority_over_saved_pin_positions() {
         active: false,
         pinned: true,
         notification: None,
+        notification_activity: None,
         launch_path: None,
         shortcut: None,
         model_id: Some(id.into()),
@@ -1389,17 +1578,94 @@ pub async fn list_dock_apps(
     source: WebviewWindow,
     known_revision: Option<u32>,
 ) -> Result<Option<DockAppsSnapshot>, String> {
-    if source.label() == "dock" && crate::desktop::dock_suppressed(&app) {
+    let dock = source.label() == "dock";
+    if dock && crate::desktop::dock_suppressed(&app) {
         return Ok(None);
     }
+    let catalog = app.state::<AppCatalog>();
+    if let Some(snapshot) = catalog.fresh_snapshot()? {
+        return Ok(snapshot.newer_than(known_revision));
+    }
+    let mut scanner = catalog.scanner.clone().lock_owned().await;
+    if dock && crate::desktop::dock_suppressed(&app) {
+        return Ok(None);
+    }
+    if let Some(snapshot) = catalog.fresh_snapshot()? {
+        return Ok(snapshot.newer_than(known_revision));
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        let taskbar = app.state::<TaskbarOrder>().snapshot();
-        let settings = crate::desktop::window(&app, "settings")
-            .and_then(|window| crate::desktop::handle(&window))
-            .ok();
-        let app_order = app.state::<DockStore>().app_order();
         app.state::<AppCatalog>()
-            .refresh(&taskbar, settings, &app_order, known_revision)
+            .refresh(&app, &mut scanner)
+            .map(|snapshot| snapshot.newer_than(known_revision))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn refresh_dock_app_icon(
+    app: AppHandle,
+    source: WebviewWindow,
+    id: String,
+    folder_entry_id: Option<String>,
+) -> Result<(), String> {
+    if source.label() != "context" {
+        return Err("Open the app’s dock menu first.".into());
+    }
+    let mut scanner = app.state::<AppCatalog>().scanner.clone().lock_owned().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let catalog = app.state::<AppCatalog>();
+        let store = app.state::<DockStore>();
+        let folder_path = folder_entry_id
+            .as_deref()
+            .map(|entry| folder_app_icon_path(&store.widgets()?.items, entry, &id))
+            .transpose()?
+            .flatten();
+        let apps = catalog.apps()?;
+        let dock_app = apps.iter().find(|item| item.id == id);
+        if dock_app.is_none() && folder_entry_id.is_none() {
+            return Err("This app is no longer in the dock.".into());
+        }
+        let _apartment = ShellApartment::enter();
+        let icon = if id == SETTINGS_APP_ID {
+            Some(settings_icon())
+        } else {
+            dock_app
+                .and_then(DockApp::read_icon)
+                .or_else(|| folder_path.as_deref().and_then(executable_icon))
+        }
+        .ok_or("Windows couldn’t load this app’s icon.")?;
+        drop(apps);
+
+        let widgets = folder_entry_id
+            .as_deref()
+            .map(|entry| store.replace_folder_app_icon(entry, &id, &icon))
+            .transpose()?
+            .flatten();
+        let icon: Arc<str> = icon.into();
+        scanner.icons.insert(id.clone(), icon.clone());
+        if let Some(pin) = scanner.pins.iter_mut().find(|pin| pin.id == id) {
+            pin.icon = Some(icon.clone());
+        }
+        let changed = {
+            let mut published = catalog.published.lock().map_err(|error| error.to_string())?;
+            let index = published.apps.iter().position(|item| {
+                item.id == id && item.icon.as_deref() != Some(icon.as_ref())
+            });
+            if let Some(index) = index {
+                Arc::make_mut(&mut published.apps)[index].icon = Some(icon);
+                published.revision = published.revision.wrapping_add(1);
+            }
+            index.is_some()
+        };
+        drop(scanner);
+        if changed {
+            let _ = app.emit("dock-apps-changed", ());
+        }
+        if let Some(widgets) = widgets {
+            let _ = app.emit("widgets-changed", widgets);
+        }
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1414,9 +1680,9 @@ pub fn move_dock_app(
     anchor: String,
     before: bool,
 ) -> Result<(), String> {
-    let data = catalog.0.lock().map_err(|error| error.to_string())?;
+    let apps = catalog.apps()?;
     let order_id = |id: &str| {
-        data.apps
+        apps
             .iter()
             .find(|app| app.id == id)
             .map(DockApp::order_id)
@@ -1424,57 +1690,71 @@ pub fn move_dock_app(
     };
     let source = order_id(&id)?;
     let anchor = order_id(&anchor)?;
-    let visible: Vec<_> = data.apps.iter().map(DockApp::order_id).collect();
-    drop(data);
+    let visible: Vec<_> = apps.iter().map(DockApp::order_id).collect();
     store.move_app(&visible, &source, &anchor, before)?;
     let _ = app.emit("dock-apps-changed", ());
     Ok(())
 }
 
 #[tauri::command]
-pub fn set_app_pinned(
+pub async fn set_app_pinned(
     app: AppHandle,
-    catalog: State<'_, AppCatalog>,
     id: String,
     pinned: bool,
 ) -> Result<(), String> {
-    let mut data = catalog.0.lock().map_err(|error| error.to_string())?;
-    let item = data
-        .apps
-        .iter()
-        .find(|item| item.id == id)
-        .ok_or("This app is no longer in the dock.")?;
-    if item.pinned == pinned {
-        return Ok(());
-    }
-    let mut next = data.preferences.clone();
-    if pinned {
-        next.hidden.remove(&id);
-        if item.shortcut.is_none() {
-            let path = item
-                .launch_path
-                .clone()
-                .ok_or("This app has no available launcher.")?;
-            next.added.push(SavedPin {
-                id: id.clone(),
-                name: item.name.clone(),
-                path,
-                model_id: item.model_id.clone(),
-            });
+    tauri::async_runtime::spawn_blocking(move || {
+        let catalog = app.state::<AppCatalog>();
+        let _writer = catalog.pin_writer.lock().map_err(|error| error.to_string())?;
+        let (apps, preferences) = {
+            let published = catalog.published.lock().map_err(|error| error.to_string())?;
+            (published.apps.clone(), published.preferences.clone())
+        };
+        let item = apps
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or("This app is no longer in the dock.")?;
+        if item.pinned == pinned {
+            return Ok(());
         }
-    } else if item.shortcut.is_some() {
-        next.hidden.insert(id.clone());
-    } else {
-        next.added.retain(|pin| pin.id != id);
-    }
-    save_json(&catalog.1, &next)?;
-    data.preferences = next;
-    if let Some(item) = data.apps.iter_mut().find(|item| item.id == id) {
-        item.pinned = pinned;
-        data.revision = data.revision.wrapping_add(1);
-    }
-    let _ = app.emit("dock-apps-changed", ());
-    Ok(())
+        let mut next = (*preferences).clone();
+        if pinned {
+            next.hidden.remove(&id);
+            if item.shortcut.is_none() {
+                let path = item
+                    .launch_path
+                    .clone()
+                    .ok_or("This app has no available launcher.")?;
+                next.added.push(SavedPin {
+                    id: id.clone(),
+                    name: item.name.clone(),
+                    path,
+                    model_id: item.model_id.clone(),
+                });
+            }
+        } else if item.shortcut.is_some() {
+            next.hidden.insert(id.clone());
+        } else {
+            next.added.retain(|pin| pin.id != id);
+        }
+        drop(apps);
+        save_json(&catalog.pin_path, &next)?;
+        {
+            let mut published = catalog.published.lock().map_err(|error| error.to_string())?;
+            published.preferences = Arc::new(next);
+            published.refreshed = None;
+            if let Some(item) = Arc::make_mut(&mut published.apps)
+                .iter_mut()
+                .find(|item| item.id == id)
+            {
+                item.pinned = pinned;
+                published.revision = published.revision.wrapping_add(1);
+            }
+        }
+        let _ = app.emit("dock-apps-changed", ());
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub fn focus_window(hwnd: HWND) -> bool {
@@ -1520,10 +1800,7 @@ fn window_launch_arguments(exe: &str) -> Option<&'static str> {
 
 impl AppCatalog {
     fn get_app(&self, id: &str) -> Result<DockApp, String> {
-        self.0
-            .lock()
-            .map_err(|error| error.to_string())?
-            .apps
+        self.apps()?
             .iter()
             .find(|app| app.id == id)
             .cloned()

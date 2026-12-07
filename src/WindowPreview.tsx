@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, type CSSProperties } from 'react';
-import { middleClick } from './DockOverlays';
+import { middleClick } from './middleClick';
 import { useDockAppearance } from './dockAppearance';
 import { defaults, desktop, type Settings } from './model';
 import { PlaybackControls, type PlaybackState } from './PlaybackControls';

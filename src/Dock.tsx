@@ -3,17 +3,18 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { Minus, Orbit, Settings2 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithRef, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
 import { defaults, demoApps, readSettings, subscribeSettings, verticalDock, type DockApp, type Settings } from './model';
-import { followPopupMotion, magnification } from './dockMotion';
+import { animateDockNotification, appsWithNewNotifications, followPopupMotion, magnification, notificationMotionDuration } from './dockMotion';
 import { AppIcon, appIconStyle, DockAppIcon, NotificationBadge, notificationLabel } from './AppIcon';
 import { DockEffects, DockSnowCap } from './DockEffects';
 import { DockSnow } from './dockSnow';
 import { useDockAppearance } from './dockAppearance';
-import { appMenuTarget, dockPopupAnchor, middleClick, openDockMenu, widgetMenuTarget } from './DockOverlays';
+import { appMenuTarget, openDockMenu, widgetMenuTarget } from './dockMenu';
+import { middleClick } from './middleClick';
 import { preferredWidgetWidth, WidgetFace } from './WidgetFaces';
 import { useDockApps } from './useDockApps';
 import { isLayoutWidget, isSpotifyKind, isStartWidget, isWidgetContainer, widgetCatalog } from './widgetCatalog';
 import {
-  containerLayout, defaultSpacerSize, editWidgets, hasWidgetSurface, placeWidget, removeWidget, rowApps,
+  containerLayout, defaultSpacerSize, dockPopupAnchor, editWidgets, hasWidgetSurface, placeWidget, removeWidget, rowApps,
   useWidgetDrag, useWidgets, widgetAppearance, widgetColorStyle, widgetNames, widgetScale,
   type WidgetDrag, type WidgetItem, type WidgetKind, type WidgetTarget,
 } from './widgets';
@@ -206,6 +207,11 @@ interface ClickPulse {
   squishDuration: number;
 }
 
+interface NotificationPulse {
+  ids: ReadonlySet<string>;
+  delay: number;
+}
+
 const starFlights = [
   [-.7, -.32, -65], [-.51, -.66, 75], [-.23, -.9, -94], [.06, -.97, 78],
   [.35, -.82, 99], [.58, -.54, -78], [.71, -.28, 52],
@@ -264,7 +270,7 @@ function dropTarget(body: HTMLElement, drag: WidgetDrag, vertical: boolean): Doc
   return { container: intoGroup ? group.node.dataset.dockWidget : undefined, before: before?.node.dataset.dockWidget };
 }
 
-export function Dock({ settings, apps, allApps, items, drag, preview = false, editing = false, contextOpen = false, revealed = true, onSettings, onActivate, onDrop, onMoveApp, onMeasure, onError }: {
+export function Dock({ settings, apps, allApps, items, drag, preview = false, editing = false, contextOpen = false, revealed = true, notificationPulse, onSettings, onActivate, onDrop, onMoveApp, onMeasure, onError }: {
   settings: Settings;
   apps: DockApp[];
   allApps: DockApp[];
@@ -274,6 +280,7 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
   editing?: boolean;
   contextOpen?: boolean;
   revealed?: boolean;
+  notificationPulse?: NotificationPulse;
   onSettings: () => void;
   onActivate: (id: string) => void;
   onDrop?: (drag: WidgetDrag, target: DockDropTarget | undefined) => void;
@@ -314,7 +321,9 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
   const position = activeHover && Math.max(0, Math.min(apps.length - 1, hoverIndex + activeHover.offset));
   const motion = magnification(apps.length, position, iconSize, zoom, settings.falloff, room, room / 2, settings.alignment);
   const playingClick = motionAllowed && visible && !resting && clickPulse?.effect === settings.appIconClickEffect ? clickPulse : undefined;
-  const expanded = !!activeHover || playingClick?.effect === 'stars' || playingClick?.effect === 'bounce';
+  const playingNotification = motionAllowed && !resting ? notificationPulse : undefined;
+  const expanded = !!activeHover || !!playingNotification || playingClick?.effect === 'stars' || playingClick?.effect === 'bounce';
+  const notificationZoom = settings.magnify ? Math.max(1.2, settings.zoom) : 1.24;
   const hasDock = width > 0 || !!drag;
   const rowIndex = displayed.findIndex((item) => item.kind === 'apps');
   const target = drag?.inside && body.current ? dropTarget(body.current, drag, vertical) : undefined;
@@ -394,6 +403,15 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
     const timer = window.setTimeout(updateRegion, motionAllowed ? settings.duration : 0);
     return () => window.clearTimeout(timer);
   }, [expanded, motionAllowed, preview, settings.duration]);
+
+  useEffect(() => {
+    if (!playingNotification || !body.current) return;
+    const icons = [...playingNotification.ids].flatMap((id) => {
+      const icon = buttons.current.get(id)?.querySelector<HTMLElement>('.dock-icon-motion');
+      return icon?.isConnected ? [icon] : [];
+    });
+    if (icons.length) return animateDockNotification(body.current, icons, settings.edge, notificationZoom, playingNotification.delay);
+  }, [playingNotification, settings.edge, notificationZoom]);
 
   useEffect(() => {
     const listener = previewListener.current;
@@ -549,7 +567,8 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
               {...(!preview && middleClick(() => activate(app.id, () =>
                 void invoke('launch_app', { id: app.id }).catch(onError))))}
               onContextMenu={preview ? undefined : (event) => openDockMenu(event, appMenuTarget(app), onError)}
-              style={{ '--icon-scale': scale, '--icon-shift': `${shift}px`, '--icon-rise': `${(scale - 1) * 5}px`, zIndex: pulse ? 3 : activeHover?.id === app.id ? 2 : 1 } as CSSProperties}>
+              style={{ '--icon-scale': scale, '--icon-shift': `${shift}px`, '--icon-rise': `${(scale - 1) * 5}px`,
+                zIndex: pulse || playingNotification?.ids.has(app.id) ? 3 : activeHover?.id === app.id ? 2 : 1 } as CSSProperties}>
               <span className="dock-icon-motion">
                 <span className="dock-click-motion" key={pulse?.sequence ?? 0} data-click-effect={pulse?.effect}
                   style={pulse && { '--app-click-time': `${pulse.duration}ms`, '--app-squish-time': `${pulse.squishDuration}ms` } as CSSProperties}>
@@ -621,6 +640,10 @@ export function DesktopDock() {
   const [placementError, setPlacementError] = useState('');
   const [drag, setDrag] = useState<WidgetDrag>();
   const [revealed, setRevealed] = useState(false);
+  const revealVersion = useRef(0);
+  const previousNotificationApps = useRef<DockApp[]>(undefined);
+  const notificationQueue = useRef({ version: 0, waiting: false, ids: new Set<string>() });
+  const [notificationPulse, setNotificationPulse] = useState<NotificationPulse>();
   const [editing, setEditing] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [layoutHeight, setLayoutHeight] = useState<number>();
@@ -635,23 +658,78 @@ export function DesktopDock() {
     let disposed = false;
     let changed = false;
     const unlisten = subscribeSettings((value) => { changed = true; if (!disposed) setSettings(value); });
-    let revealChanged = false;
-    const revealListener = listen<boolean>('dock-revealed', ({ payload }) => { revealChanged = true; if (!disposed) setRevealed(payload); });
+    const initialRevealVersion = revealVersion.current;
+    const revealListener = listen<boolean>('dock-revealed', ({ payload }) => {
+      if (disposed) return;
+      revealVersion.current++;
+      setRevealed(payload);
+    });
     const dragListener = listen<WidgetDrag>('widget-drag', ({ payload }) => { if (!disposed) setDrag(payload); });
     let editChanged = false;
     const editListener = listen<boolean>('widget-editing', ({ payload }) => { editChanged = true; if (!disposed) setEditing(payload); });
     const contextListener = listen<boolean>('context-menu-state', ({ payload }) => { if (!disposed) setContextOpen(payload); });
-    void revealListener.then(() => invoke<boolean>('read_dock_revealed')).then((value) => { if (!disposed && !revealChanged) setRevealed(value); }).catch(console.error);
+    void revealListener.then(() => invoke<boolean>('read_dock_revealed')).then((value) => {
+      if (!disposed && initialRevealVersion === revealVersion.current) setRevealed(value);
+    }).catch(console.error);
     void editListener.then(() => invoke<boolean>('read_widget_editing')).then((value) => { if (!disposed && !editChanged) setEditing(value); }).catch(console.error);
     void unlisten.then(() => readSettings()).then((value) => { if (!changed && !disposed) setSettings(value); }).catch(console.error);
     return () => { disposed = true; window.clearTimeout(errorTimer.current); for (const listener of [unlisten, revealListener, dragListener, editListener, contextListener]) void listener.then((fn) => fn()).catch(console.error); };
   }, []);
 
-  const visibleApps = rowApps(apps, items);
+  const visibleApps = useMemo(() => rowApps(apps, items), [apps, items]);
   const hasAppRow = items.some((item) => item.kind === 'apps'
     || (isWidgetContainer(item.kind) && item.children?.some((child) => child.kind === 'apps')));
   const count = hasAppRow ? visibleApps.length : 0;
   const { width: layoutWidth, iconSize: layoutIconSize } = dockMetrics(settings, items, count);
+  const notify = settings.notificationBounce && hasAppRow && !drag && !editing && !contextOpen;
+
+  useEffect(() => {
+    const previous = previousNotificationApps.current;
+    if (ready) previousNotificationApps.current = visibleApps;
+    const queue = notificationQueue.current;
+    if (!notify || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      queue.version++;
+      queue.waiting = false;
+      queue.ids.clear();
+      if (notificationPulse) setNotificationPulse(undefined);
+      return;
+    }
+    if (!ready || !previous) return;
+
+    // Windows can report the toast and its badge in adjacent snapshots.
+    for (const id of appsWithNewNotifications(previous, visibleApps)) {
+      if (!notificationPulse?.ids.has(id)) queue.ids.add(id);
+    }
+    if (!queue.ids.size || queue.waiting || notificationPulse) return;
+
+    const request = ++queue.version;
+    queue.waiting = true;
+    const reveal = revealVersion.current;
+    void invoke<boolean>('reveal_dock_for_notification').then((allowed) => {
+      if (request !== queue.version) return;
+      const ids = queue.ids;
+      queue.ids = new Set();
+      queue.waiting = false;
+      if (!allowed) return;
+      if (reveal === revealVersion.current) {
+        revealVersion.current++;
+        setRevealed(true);
+      }
+      setNotificationPulse({ ids, delay: revealed ? 0 : settings.revealDuration });
+    }, (error) => {
+      if (request !== queue.version) return;
+      queue.ids.clear();
+      queue.waiting = false;
+      console.error(error);
+    });
+  }, [notificationPulse, notify, ready, revealed, settings.revealDuration, visibleApps]);
+
+  useEffect(() => {
+    if (!notificationPulse) return;
+    const timer = window.setTimeout(() => setNotificationPulse((current) => current === notificationPulse ? undefined : current),
+      notificationPulse.delay + notificationMotionDuration + 32);
+    return () => window.clearTimeout(timer);
+  }, [notificationPulse]);
 
   useEffect(() => {
     if (!ready || !widgetsReady) return;
@@ -660,8 +738,13 @@ export function DesktopDock() {
     let timer: number | undefined;
     async function place() {
       try {
-        await invoke('place_dock', { count, layoutWidth, layoutHeight, layoutIconSize });
+        const version = revealVersion.current;
+        const visible = await invoke<boolean>('place_dock', { count, layoutWidth, layoutHeight, layoutIconSize });
         if (disposed) return;
+        if (version === revealVersion.current) {
+          revealVersion.current++;
+          setRevealed(visible);
+        }
         failures = 0;
         setPlacementError('');
       } catch (error) {
@@ -693,7 +776,8 @@ export function DesktopDock() {
 
   return <>
     {(error || appError || placementError) && <p className="dock-error" role="alert">{error || appError || placementError}</p>}
-    <Dock settings={settings} apps={visibleApps} allApps={apps} items={items} drag={drag} editing={editing} contextOpen={contextOpen} revealed={revealed} onSettings={() => void invoke('open_settings').catch(reportError)}
+    <Dock settings={settings} apps={visibleApps} allApps={apps} items={items} drag={drag} editing={editing} contextOpen={contextOpen} revealed={revealed}
+      notificationPulse={notify ? notificationPulse : undefined} onSettings={() => void invoke('open_settings').catch(reportError)}
       onActivate={(id) => void invoke('activate_app', { id, toggle: true }).catch(reportError)}
       onDrop={finishDrop} onMoveApp={moveApp} onMeasure={setLayoutHeight} onError={reportError} />
   </>;

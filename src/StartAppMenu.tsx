@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowLeft, Check, ChevronRight, Folder, Heart, Menu as MenuIcon } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, Folder, Heart, Menu as MenuIcon, RotateCw } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { StartApp } from './startAppCatalog';
 import type { StartAppFolder } from './startLayout';
@@ -18,7 +18,7 @@ export interface StartAppMenuTarget {
   y: number;
 }
 
-export function StartAppMenu({ target, favorite, canFavorite, folders, dismiss, onFavorite, onAddToFolder, onCommand, onWindowsMenu }: {
+export function StartAppMenu({ target, favorite, canFavorite, folders, dismiss, onFavorite, onAddToFolder, onRefreshIcon, onCommand, onWindowsMenu }: {
   target: StartAppMenuTarget;
   favorite: boolean;
   canFavorite: boolean;
@@ -26,6 +26,7 @@ export function StartAppMenu({ target, favorite, canFavorite, folders, dismiss, 
   dismiss: (restoreFocus?: boolean) => void;
   onFavorite: () => void;
   onAddToFolder: (folderId: string) => void;
+  onRefreshIcon: () => void;
   onCommand: (session: number, command: number) => void;
   onWindowsMenu: () => void;
 }) {
@@ -107,6 +108,7 @@ export function StartAppMenu({ target, favorite, canFavorite, folders, dismiss, 
         disabled={!canFavorite} onClick={() => setFolderMenu(true)}>
         <Folder size={15} /><span>Add to folder</span><ChevronRight size={14} />
       </button>}
+      <button type="button" role="menuitem" onClick={onRefreshIcon}><RotateCw size={15} />Refresh icon</button>
     </>}
     <div role="separator" />
     {folderMenu ? folders?.map((folder) => {
