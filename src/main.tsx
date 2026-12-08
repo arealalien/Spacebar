@@ -3,6 +3,7 @@ import type { ComponentType } from 'react';
 
 const params = new URLSearchParams(location.search);
 const surface = params.get('surface');
+const gestureCursor = isTauri() && surface === 'gesture-cursor';
 document.documentElement.dataset.surface = surface ?? 'settings';
 
 async function loadSurface(): Promise<ComponentType<{ widgetId: string | null }>> {
@@ -18,6 +19,7 @@ async function loadSurface(): Promise<ComponentType<{ widgetId: string | null }>
       case 'system': return (await import('./SystemPanel')).SystemPanel;
       case 'widget-popup': return (await import('./SpotifyWidgets')).WidgetPopup;
       case 'drag': return (await import('./DragPreview')).DragPreview;
+      case 'gesture-cursor': return (await import('./GestureCursor')).GestureCursor;
     }
   }
 
@@ -26,7 +28,7 @@ async function loadSurface(): Promise<ComponentType<{ widgetId: string | null }>
 
 async function mountSurface() {
   const [Surface, { createRoot }, { createElement }] = await Promise.all([
-    loadSurface(), import('react-dom/client'), import('react'), import('./surfaceStyles'),
+    loadSurface(), import('react-dom/client'), import('react'), gestureCursor ? undefined : import('./surfaceStyles'),
   ]);
   createRoot(document.getElementById('root')!).render(createElement(Surface, { widgetId: params.get('widget') }));
 }

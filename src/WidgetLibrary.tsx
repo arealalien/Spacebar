@@ -1,10 +1,10 @@
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ArrowLeft, Check, Clock3, Columns2, Cpu, FolderOpen, Grid2X2, Headphones, LayoutGrid, NotebookPen, Search } from 'lucide-react';
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useState, type CSSProperties } from 'react';
 import { WidgetSpecimen } from './WidgetFaces';
 import { openImageEditor } from './ImageWidget';
 import { demoApps, desktop, type DockApp } from './model';
 import { useDockApps } from './useDockApps';
+import { useSettingsVisible } from './useSettingsVisible';
 import { allWidgets, editWidgets, placeWidget, rowApps, useWidgetDrag, widgetAppearance, widgetColorStyle, widgetNames, type WidgetItem, type WidgetKind } from './widgets';
 import { clockKinds, repeatableWidget, spotifyKinds, weatherKinds, widgetCatalog } from './widgetCatalog';
 
@@ -56,45 +56,6 @@ function WidgetCard({ kind, items, ready, apps, live, onError }: {
     {unique && installed && <span className="widget-card-added" aria-hidden="true"><Check size={10} strokeWidth={3} /></span>}
     <span className="widget-card-caption">{label}</span>
   </button>;
-}
-
-function useSettingsVisible() {
-  const [visible, setVisible] = useState(!desktop);
-  useEffect(() => {
-    if (!desktop) return;
-    const settings = getCurrentWindow();
-    let disposed = false;
-    let hiddenByApp = false;
-    let sequence = 0;
-
-    function checkVisibility() {
-      if (disposed) return;
-      const request = ++sequence;
-      if (hiddenByApp || document.hidden) {
-        setVisible(false);
-        return;
-      }
-      void Promise.all([settings.isVisible(), settings.isMinimized()]).then(([shown, minimized]) => {
-        if (!disposed && request === sequence) setVisible(shown && !minimized);
-      }).catch(console.error);
-    }
-
-    const visibility = settings.listen<boolean>('settings-visibility-changed', ({ payload }) => {
-      if (disposed) return;
-      hiddenByApp = !payload;
-      ++sequence;
-      setVisible(payload);
-    });
-    const focus = settings.onFocusChanged(checkVisibility);
-    document.addEventListener('visibilitychange', checkVisibility);
-    void visibility.then(checkVisibility, (error) => { console.error(error); checkVisibility(); });
-    return () => {
-      disposed = true;
-      document.removeEventListener('visibilitychange', checkVisibility);
-      for (const listener of [visibility, focus]) void listener.then((unlisten) => unlisten()).catch(console.error);
-    };
-  }, []);
-  return visible;
 }
 
 export function WidgetLibrary({ items, ready, query, selected }: {

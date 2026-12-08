@@ -74,6 +74,7 @@ struct Strip {
     peek: Option<isize>,
     selected: Option<usize>,
     leaving: bool,
+    gesture: bool,
     animation: Option<Animation>,
     progress: f64,
     slide: i32,
@@ -379,8 +380,12 @@ pub fn show_window_previews(
     token: String,
     app_id: String,
     anchor: PopupAnchor,
+    gesture: Option<bool>,
 ) -> Result<bool, String> {
-    if crate::desktop::dock_suppressed(&app) {
+    let gesture = gesture.unwrap_or(false);
+    if (gesture && !crate::desktop::gesture_preview_available(&app))
+        || crate::desktop::dock_suppressed(&app)
+    {
         return Ok(false);
     }
     let source = catalog.preview_source(&app_id)?;
@@ -440,6 +445,7 @@ pub fn show_window_previews(
         peek: None,
         selected: None,
         leaving: false,
+        gesture,
         animation: animated.then(|| Animation {
             start: Instant::now(),
             duration: Duration::from_millis(ENTER_MS),
@@ -556,13 +562,28 @@ pub async fn preview_media(
 }
 
 #[tauri::command]
-pub fn hide_window_previews(previews: State<'_, Previews>, token: String) {
+pub fn hide_window_previews(app: AppHandle, previews: State<'_, Previews>, token: String) {
     if let Ok(mut state) = previews.0.lock() {
         if let Some(strip) = state.as_mut().filter(|strip| strip.layout.token == token) {
-            strip.leaving = true;
+            if strip.gesture {
+                strip.exit(&app);
+            } else {
+                strip.leaving = true;
+            }
         }
     }
     previews.wake_watcher();
+}
+
+pub(crate) fn close_gesture_preview(app: &AppHandle) {
+    let previews = app.state::<Previews>();
+    let Ok(mut state) = previews.0.lock() else {
+        return;
+    };
+    if let Some(strip) = state.as_mut().filter(|strip| strip.gesture) {
+        strip.exit(app);
+        previews.wake_watcher();
+    }
 }
 
 #[tauri::command]
@@ -943,6 +964,7 @@ impl Previews {
             strip.leaving = true;
         }
         if strip.layout.open
+            && !strip.gesture
             && strip.leaving
             && !over_panel
             && !over_previous

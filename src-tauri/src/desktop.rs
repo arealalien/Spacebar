@@ -5,6 +5,7 @@ use crate::{
     dock_config::{self, DockStore},
     dock_session,
     dock_visibility::{self, ForegroundVisibility},
+    gestures::{self, GestureAction, Gestures},
     image_editor_backdrop,
     media::{self, MediaState},
     popups::{self, PopupState},
@@ -101,6 +102,7 @@ struct DockPlacement {
     revealed: bool,
     suppressed: bool,
     notification_until: Option<Instant>,
+    gesture: DockGesture,
     idle_since: Option<Instant>,
     hide_at: Option<Instant>,
     effects: Option<DockEffectScene>,
@@ -117,6 +119,52 @@ struct DockEffectScene {
 
 #[derive(Default)]
 struct DockEffectsWindow(Mutex<()>);
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+struct GestureCursorPoint {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Default)]
+struct GestureCursorWindow(Mutex<GestureCursorScene>);
+
+#[derive(Default)]
+struct GestureCursorScene {
+    preparing: bool,
+    hwnd: Option<usize>,
+    visible_bounds: Option<Bounds>,
+    target: Option<(Bounds, GestureCursorPoint)>,
+}
+
+impl GestureCursorScene {
+    fn show(&mut self, app: &AppHandle) {
+        let Some((bounds, point)) = self.target else {
+            return;
+        };
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        if self.visible_bounds != Some(bounds) {
+            let positioned = unsafe {
+                SetWindowPos(
+                    hwnd as HWND,
+                    HWND_TOPMOST,
+                    bounds.left,
+                    bounds.top,
+                    bounds.width,
+                    bounds.height,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                ) != 0
+            };
+            if !positioned {
+                return;
+            }
+            self.visible_bounds = Some(bounds);
+        }
+        let _ = app.emit_to("gesture-cursor", "gesture-cursor-changed", point);
+    }
+}
 
 fn overlaps_start(layout: DockLayout, panel: Option<Panel>) -> bool {
     let Some(panel) = panel else { return false };
@@ -137,6 +185,54 @@ fn dock_behind_start(app: &AppHandle, layout: DockLayout, native_start: Option<P
 
 #[derive(Default)]
 struct Placement(Mutex<DockPlacement>);
+
+#[derive(Default)]
+struct DockGesture {
+    armed_until: Option<Instant>,
+    activate_until: Option<Instant>,
+    previewing: bool,
+}
+
+impl DockGesture {
+    fn accept(&mut self, action: &GestureAction, now: Instant) -> bool {
+        let idle = Duration::from_secs(3);
+        match action {
+            GestureAction::Reveal => {
+                self.activate_until = None;
+                self.previewing = false;
+                self.armed_until = Some(now + idle);
+            }
+            GestureAction::Point { .. } if self.armed(now) => {
+                self.previewing = false;
+                self.armed_until = Some(now + idle);
+            }
+            GestureAction::WindowPreview { open } if self.armed(now) => {
+                self.previewing = *open;
+                self.armed_until = Some(now + idle);
+            }
+            GestureAction::Activate if self.armed(now) && !self.previewing => {
+                self.armed_until = None;
+                self.activate_until = Some(now + Duration::from_secs(1));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn armed(&self, now: Instant) -> bool {
+        self.armed_until.is_some_and(|until| now < until)
+    }
+
+    fn clear(&mut self) -> bool {
+        self.activate_until = None;
+        self.previewing = false;
+        self.armed_until.take().is_some()
+    }
+
+    fn take_activation(&mut self, now: Instant) -> bool {
+        self.activate_until.take().is_some_and(|until| now < until)
+    }
+}
 
 #[derive(Default)]
 struct PreviousForeground(AtomicUsize);
@@ -366,6 +462,84 @@ pub(crate) fn move_popup(hwnd: HWND, bounds: RECT) -> bool {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn gesture_cursor_matches_the_pixel_on_its_monitor() {
+        let monitor = RECT {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: 0,
+        };
+        let (bounds, corner) = gesture_cursor_target(monitor, POINT { x: -1920, y: -1080 }).unwrap();
+        assert_eq!((bounds.left, bounds.top), (-1920, -1080));
+        assert_eq!((bounds.width, bounds.height), (1920, 1080));
+        assert_eq!((corner.x, corner.y), (0.0, 0.0));
+
+        let (_, point) = gesture_cursor_target(monitor, POINT { x: -1, y: -270 }).unwrap();
+        assert_eq!(point.x, 1919.0 / 1920.0);
+        assert_eq!(point.y, 0.75);
+        assert!(gesture_cursor_target(monitor, POINT { x: 0, y: -270 }).is_none());
+        assert!(gesture_cursor_target(RECT::default(), POINT::default()).is_none());
+    }
+
+    #[test]
+    fn dock_gestures_require_a_fresh_wake_and_authorize_each_pinch_once() {
+        let now = Instant::now();
+        let mut gesture = DockGesture::default();
+        let point = GestureAction::Point {
+            x: 0.5,
+            y: 0.5,
+            reanchor: false,
+        };
+        assert!(!gesture.accept(&GestureAction::Activate, now));
+        assert!(!gesture.accept(&point, now));
+        assert!(gesture.accept(&GestureAction::Reveal, now));
+        let pointed_at = now + Duration::from_secs(2);
+        assert!(gesture.accept(&point, pointed_at));
+        let pinched_at = pointed_at + Duration::from_secs(2);
+        assert!(gesture.accept(&GestureAction::Activate, pinched_at));
+        assert!(!gesture.accept(&point, pinched_at));
+        assert!(!gesture.accept(&GestureAction::Activate, pinched_at));
+        assert!(gesture.take_activation(pinched_at));
+        assert!(!gesture.take_activation(pinched_at));
+    }
+
+    #[test]
+    fn holding_a_preview_keeps_the_dock_armed_until_pointing_resumes() {
+        let start = Instant::now();
+        let mut gesture = DockGesture::default();
+        let preview = GestureAction::WindowPreview { open: true };
+        assert!(!gesture.accept(&preview, start));
+        assert!(gesture.accept(&GestureAction::Reveal, start));
+        assert!(gesture.accept(&preview, start + Duration::from_secs(2)));
+        assert!(gesture.accept(&preview, start + Duration::from_secs(4)));
+        assert!(gesture.previewing);
+        assert!(!gesture.accept(&GestureAction::Activate, start + Duration::from_secs(4)));
+        let point = GestureAction::Point {
+            x: 0.4,
+            y: 0.4,
+            reanchor: true,
+        };
+        assert!(gesture.accept(&point, start + Duration::from_secs(5)));
+        assert!(!gesture.previewing);
+        assert!(gesture.accept(&GestureAction::Activate, start + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn stale_gestures_and_dismissed_pinch_tickets_cannot_open_apps() {
+        let now = Instant::now();
+        let mut gesture = DockGesture::default();
+        assert!(gesture.accept(&GestureAction::Reveal, now));
+        assert!(!gesture.accept(&GestureAction::Activate, now + Duration::from_secs(3)));
+        assert!(gesture.accept(&GestureAction::Reveal, now));
+        assert!(gesture.accept(&GestureAction::Activate, now));
+        assert!(!gesture.take_activation(now + Duration::from_secs(1)));
+        assert!(gesture.accept(&GestureAction::Reveal, now));
+        assert!(gesture.accept(&GestureAction::Activate, now));
+        gesture.clear();
+        assert!(!gesture.take_activation(now));
+    }
 
     #[test]
     fn dock_effects_leave_room_for_snow_and_stop_at_the_monitor_edges() {
@@ -1442,6 +1616,7 @@ fn hide_dock_now(app: &AppHandle, hwnd: HWND, state: &mut DockPlacement) {
     unsafe { ShowWindow(hwnd, SW_HIDE) };
     state.start_revealed = false;
     state.notification_until = None;
+    dismiss_dock_gesture(app, state);
     state.idle_since = None;
     state.hide_at = None;
     hide_dock_effects(app, state);
@@ -1483,6 +1658,223 @@ fn reveal_dock_for_notification(
         set_revealed(&app, hwnd, &mut state, true, settings.reveal_duration);
     }
     Ok(state.revealed)
+}
+
+fn gesture_dock_available(app: &AppHandle, state: &DockPlacement) -> bool {
+    let popups = app.state::<PopupState>();
+    !dock_session::SESSION.paused()
+        && app.state::<Gestures>().active()
+        && !state.suppressed
+        && state.layout.is_some_and(|layout| layout.has_content)
+        && !popups.editing()
+        && !popups.menu_open()
+        && !app.state::<WidgetDrag>().active()
+        && !app.state::<OpenFolder>().active()
+        && !app.state::<WidgetPopup>().active()
+        && !app.state::<SystemPanel>().active()
+}
+
+pub(crate) fn prepare_gesture_cursor(app: &AppHandle) {
+    let cursor = app.state::<GestureCursorWindow>();
+    let Ok(mut scene) = cursor.0.lock() else {
+        return;
+    };
+    if scene.preparing || scene.hwnd.is_some() {
+        return;
+    }
+    scene.preparing = true;
+    drop(scene);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let configure = || -> Result<usize, String> {
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == "gesture-cursor")
+                .ok_or("The gesture cursor window is unavailable.")?;
+            let surface = WebviewWindowBuilder::from_config(&app, config)
+                .and_then(|builder| builder.build())
+                .map_err(|error| error.to_string())?;
+            let click_through = surface
+                .set_ignore_cursor_events(true)
+                .map_err(|error| error.to_string())
+                .and_then(|_| handle(&surface));
+            if click_through.is_err() {
+                let _ = surface.close();
+            }
+            click_through.map(|hwnd| hwnd as usize)
+        };
+        let result = configure();
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let cursor = handle.state::<GestureCursorWindow>();
+            let Ok(mut scene) = cursor.0.lock() else {
+                return;
+            };
+            scene.preparing = false;
+            match result {
+                Ok(hwnd) => {
+                    suppress_frame(hwnd as HWND, FramelessWindow::NoActivate);
+                    scene.hwnd = Some(hwnd);
+                    scene.show(&handle);
+                }
+                Err(error) => eprintln!("Could not prepare the gesture cursor. {error}"),
+            }
+        });
+    });
+}
+
+fn gesture_cursor_target(monitor: RECT, point: POINT) -> Option<(Bounds, GestureCursorPoint)> {
+    let width = monitor.right.checked_sub(monitor.left)?;
+    let height = monitor.bottom.checked_sub(monitor.top)?;
+    if !(monitor.left..monitor.right).contains(&point.x)
+        || !(monitor.top..monitor.bottom).contains(&point.y)
+    {
+        return None;
+    }
+    Some((
+        Bounds {
+            left: monitor.left,
+            top: monitor.top,
+            width,
+            height,
+        },
+        GestureCursorPoint {
+            x: f64::from(point.x - monitor.left) / f64::from(width),
+            y: f64::from(point.y - monitor.top) / f64::from(height),
+        },
+    ))
+}
+
+pub(crate) fn show_gesture_cursor(app: &AppHandle, monitor: RECT, point: POINT) {
+    let Some(target) = gesture_cursor_target(monitor, point) else {
+        hide_gesture_cursor(app);
+        return;
+    };
+    let cursor = app.state::<GestureCursorWindow>();
+    let Ok(mut scene) = cursor.0.lock() else {
+        return;
+    };
+    if scene.target != Some(target) || scene.visible_bounds.is_none() {
+        scene.target = Some(target);
+        scene.show(app);
+    }
+}
+
+pub(crate) fn hide_gesture_cursor(app: &AppHandle) {
+    let cursor = app.state::<GestureCursorWindow>();
+    let Ok(mut scene) = cursor.0.lock() else {
+        return;
+    };
+    scene.target = None;
+    if scene.visible_bounds.take().is_some() {
+        let _ = app.emit_to(
+            "gesture-cursor",
+            "gesture-cursor-changed",
+            Option::<GestureCursorPoint>::None,
+        );
+        if let Some(hwnd) = scene.hwnd {
+            unsafe { ShowWindow(hwnd as HWND, SW_HIDE) };
+        }
+    }
+}
+
+#[tauri::command]
+fn read_gesture_cursor(
+    source: WebviewWindow,
+    cursor: State<'_, GestureCursorWindow>,
+) -> Option<GestureCursorPoint> {
+    if source.label() != "gesture-cursor" {
+        return None;
+    }
+    let scene = cursor.0.lock().ok()?;
+    scene.visible_bounds?;
+    scene.target.map(|(_, point)| point)
+}
+
+pub(crate) fn gesture_preview_available(app: &AppHandle) -> bool {
+    app.state::<Placement>().0.lock().is_ok_and(|state| {
+        state.revealed
+            && state.gesture.previewing
+            && state.gesture.armed(Instant::now())
+            && gesture_dock_available(app, &state)
+    })
+}
+
+fn dismiss_dock_gesture(app: &AppHandle, state: &mut DockPlacement) {
+    if state.gesture.previewing {
+        previews::close_gesture_preview(app);
+    }
+    if state.gesture.clear() {
+        let _ = app.emit_to("dock", "gesture-action", GestureAction::Dismiss);
+    }
+}
+
+pub(crate) fn handle_dock_gesture(app: &AppHandle, action: GestureAction) {
+    let placement = app.state::<Placement>();
+    let Ok(mut state) = placement.0.lock() else {
+        return;
+    };
+    if matches!(action, GestureAction::Dismiss) || !gesture_dock_available(app, &state) {
+        dismiss_dock_gesture(app, &mut state);
+        return;
+    }
+    let previewing = state.gesture.previewing;
+    if !state.gesture.accept(&action, Instant::now()) {
+        return;
+    }
+    if previewing && !state.gesture.previewing {
+        previews::close_gesture_preview(app);
+    }
+    if matches!(action, GestureAction::WindowPreview { .. })
+        && previewing == state.gesture.previewing
+    {
+        return;
+    }
+    if matches!(action, GestureAction::Reveal) {
+        let Ok(hwnd) = window(app, "dock").and_then(|dock| handle(&dock)) else {
+            state.gesture.clear();
+            return;
+        };
+        let duration = app.state::<DockStore>().current().reveal_duration;
+        state.idle_since = None;
+        set_revealed(app, hwnd, &mut state, true, duration);
+        drop(state);
+        let calibration = app.state::<Gestures>().calibration();
+        let _ = app.emit_to(
+            "dock",
+            "gesture-action",
+            serde_json::json!({ "type": "reveal", "calibration": calibration }),
+        );
+        return;
+    }
+    drop(state);
+    let _ = app.emit_to("dock", "gesture-action", action);
+}
+
+#[tauri::command]
+fn activate_gesture_app(
+    app: AppHandle,
+    source: WebviewWindow,
+    placement: State<'_, Placement>,
+    catalog: State<'_, AppCatalog>,
+    id: String,
+) -> Result<(), String> {
+    if source.label() != "dock" {
+        return Err("Gestures can open apps from the dock.".into());
+    }
+    let authorized = {
+        let mut state = placement.0.lock().map_err(|error| error.to_string())?;
+        state.gesture.take_activation(Instant::now())
+            && state.revealed
+            && gesture_dock_available(&app, &state)
+    };
+    if authorized {
+        apps::activate_app(app, catalog, id, None)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn dock_suppressed(app: &AppHandle) -> bool {
@@ -1608,6 +2000,11 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
         hide_dock_now(app, hwnd, &mut state);
         return;
     }
+    let now = Instant::now();
+    let gesture_active = state.gesture.armed(now) && gesture_dock_available(app, &state);
+    if state.gesture.armed_until.is_some() && !gesture_active {
+        dismiss_dock_gesture(app, &mut state);
+    }
     if !settings.auto_hide {
         state.start_revealed = false;
         state.notification_until = None;
@@ -1651,7 +2048,6 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
         && cursor.x < hit.left + hit.width + layout.margin
         && cursor.y >= hit.top - layout.margin
         && cursor.y < hit.top + hit.height + layout.margin;
-    let now = Instant::now();
     let notification_active = settings.notification_bounce
         && state.notification_until.is_some_and(|until| now < until);
     if !notification_active {
@@ -1663,6 +2059,7 @@ fn track_dock(app: &AppHandle, cursor: POINT, popup_open: bool) {
     if edge
         || dragging
         || notification_active
+        || gesture_active
         || panel.is_some()
         || start_open
         || app.state::<PopupState>().editing()
@@ -1747,10 +2144,19 @@ fn watch_pointer(app: AppHandle) {
         let mut sampled_foreground = None;
         let mut sampled_suppression = false;
         let mut sampled_pause = false;
+        let mut camera_paused = false;
         let mut visibility = ForegroundVisibility::default();
         let store = app.state::<DockStore>();
         loop {
             let paused = dock_session::SESSION.paused();
+            if paused != camera_paused {
+                camera_paused = paused;
+                if paused {
+                    app.state::<Gestures>().suspend(&app);
+                } else {
+                    app.state::<Gestures>().resume(&app);
+                }
+            }
             let recovering = !paused && dock_session::SESSION.recovery_pending();
             if recovering {
                 visibility = ForegroundVisibility::default();
@@ -1789,10 +2195,14 @@ fn watch_pointer(app: AppHandle) {
                         !state.suppressed
                             && (state.behind_start
                                 || state.start_revealed
+                                || state.gesture.armed_until.is_some()
                                 || state.hide_at.is_some()
                                 || state.layout.is_some_and(|layout| layout.has_content != state.revealed))
                     }));
-            let active = recovering || sampled_pause != paused || sampled_suppression != suppressed || tracking;
+            let cursor_targeted = !paused && app.state::<GestureCursorWindow>().0.lock()
+                .is_ok_and(|scene| scene.target.is_some());
+            let cursor_expired = cursor_targeted && !app.state::<Gestures>().owns_visual_cursor();
+            let active = recovering || sampled_pause != paused || sampled_suppression != suppressed || tracking || cursor_expired;
             if active && !queued.swap(true, Ordering::AcqRel) {
                 let entering_pause = paused && !sampled_pause;
                 sampled_pause = paused;
@@ -1817,6 +2227,10 @@ fn watch_pointer(app: AppHandle) {
                         if paused {
                             outstanding.store(false, Ordering::Release);
                             return;
+                        }
+                        // Recheck on the UI thread after any newer gesture point has applied.
+                        if cursor_expired {
+                            handle.state::<Gestures>().dismiss_unowned_mouse_cursor(&handle);
                         }
                         let start_action = handle.state::<StartMenu>().next_spacebar_action();
                         if let Some(action) = start_action {
@@ -1924,6 +2338,7 @@ pub fn run(dock_only: bool) {
         .manage(WidgetDrag::default())
         .manage(OpenFolder::default())
         .manage(Placement::default())
+        .manage(GestureCursorWindow::default())
         .manage(DockEffectsWindow::default())
         .manage(PreviousForeground::default())
         .manage(SettingsWindow::default())
@@ -1932,11 +2347,14 @@ pub fn run(dock_only: bool) {
             app.manage(DockStore::load(app.handle())?);
             app.manage(AppCatalog::load(app.handle())?);
             let config_directory = app.path().app_config_dir()?;
+            app.manage(Gestures::load(&config_directory));
             app.manage(WidgetContentStore::new(config_directory.clone()));
             app.manage(CountdownStore::new(config_directory)?);
             for config in &app.config().app.windows {
-                if matches!(config.label.as_str(), "dock-effects" | "image-editor")
-                    || (dock_only && config.label == "settings")
+                if matches!(
+                    config.label.as_str(),
+                    "dock-effects" | "gesture-cursor" | "image-editor"
+                ) || (dock_only && config.label == "settings")
                 {
                     continue;
                 }
@@ -1961,15 +2379,20 @@ pub fn run(dock_only: bool) {
                 }
             }
             let open = MenuItem::with_id(app, "settings", "Open settings", true, None::<&str>)?;
+            let stop_gestures =
+                MenuItem::with_id(app, "stop-gestures", "Stop gesture camera", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Spacebar", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
-            let mut tray = TrayIconBuilder::new()
+            let menu = Menu::with_items(app, &[&open, &stop_gestures, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("spacebar")
                 .tooltip("Spacebar")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "settings" => {
                         let _ = open_settings(app.clone(), None);
+                    }
+                    "stop-gestures" => {
+                        let _ = app.state::<Gestures>().stop(app);
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -2020,12 +2443,21 @@ pub fn run(dock_only: bool) {
                     state.note_menu_focus();
                 }
             }
+            if window.label() == "settings"
+                && (matches!(event, WindowEvent::Destroyed)
+                    || (matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false))
+                        && window.is_minimized().unwrap_or(false)))
+            {
+                let app = window.app_handle();
+                app.state::<Gestures>().hide_preview(app);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "settings" {
                     api.prevent_close();
                     let app = window.app_handle();
                     app.state::<PopupState>().set_editing(app, false);
                     if window.hide().is_ok() {
+                        app.state::<Gestures>().hide_preview(app);
                         let _ = app.emit_to("settings", "settings-visibility-changed", false);
                     }
                     let _ = app.emit("dock-apps-changed", ());
@@ -2064,6 +2496,19 @@ pub fn run(dock_only: bool) {
             place_dock,
             read_dock_revealed,
             reveal_dock_for_notification,
+            gestures::read_gesture_status,
+            gestures::set_gestures_enabled,
+            gestures::set_gesture_cursor,
+            gestures::set_gesture_control_mode,
+            gestures::list_gesture_cameras,
+            gestures::set_gesture_camera,
+            gestures::set_gesture_preview,
+            gestures::read_gesture_preview,
+            gestures::set_gesture_calibration_mode,
+            gestures::save_gesture_calibration,
+            gestures::clear_gesture_calibration,
+            read_gesture_cursor,
+            activate_gesture_app,
             read_dock_suppressed,
             set_dock_expanded,
             prepare_dock_effects,
@@ -2168,6 +2613,7 @@ pub fn run(dock_only: bool) {
         .expect("failed to run Spacebar")
         .run(|app, event| {
             if matches!(event, RunEvent::Exit) {
+                app.state::<Gestures>().shutdown(app);
                 let _ = app.state::<Replacement>().update(false, false);
             }
         });

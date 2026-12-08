@@ -1,0 +1,193 @@
+.gesture-calibration {
+  display: grid;
+  gap: 13px;
+  padding-block: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.gesture-calibration__steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gesture-calibration__steps li {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding-block-start: 6px;
+  border-top: 2px solid var(--line);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.gesture-calibration__steps [data-complete] {
+  border-color: var(--accent-ink);
+  color: var(--accent-ink);
+}
+
+.gesture-calibration__steps [aria-current='step'] {
+  border-color: var(--accent-ink);
+  color: var(--theme-ink);
+  font-weight: 760;
+}
+
+.gesture-calibration__steps svg { flex: none; }
+.gesture-calibration__steps span::first-letter { text-transform: uppercase; }
+
+.gesture-calibration__instruction {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.gesture-calibration__icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--control-well);
+  color: var(--accent-ink);
+}
+
+.gesture-calibration__instruction h3 {
+  margin: 0;
+  font: 720 17px/1.25 var(--display);
+}
+
+.gesture-calibration__instruction h3:focus { outline: none; }
+
+.gesture-calibration__instruction p {
+  margin: 4px 0 0;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.gesture-calibration__range {
+  position: relative;
+  height: 14px;
+  margin-inline: 4px;
+}
+
+.gesture-calibration__range::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 0;
+  left: 0;
+  height: 4px;
+  border-radius: 8px;
+  background: var(--track);
+}
+
+.gesture-calibration__marker {
+  position: absolute;
+  inset-block: 2px;
+  width: 2px;
+  border-radius: 3px;
+  background: var(--accent-ink);
+  transform: translateX(-50%);
+}
+
+.gesture-calibration__marker[data-live] {
+  inset-block: 3px;
+  width: 8px;
+  border-radius: 50%;
+  background: var(--theme-ink);
+  box-shadow: 0 0 0 2px var(--frosted-panel);
+}
+
+.gesture-calibration__practice-dock {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-self: start;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--control-well);
+  list-style: none;
+}
+
+.gesture-calibration__practice-dock[data-axis='vertical'] { flex-direction: column; }
+
+.gesture-calibration__practice-dock li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.gesture-calibration__practice-dock [data-selected] {
+  border-color: var(--accent-ink);
+  color: var(--accent-ink);
+  background: var(--surface-raised);
+}
+
+.gesture-calibration__confirmed { margin-inline-start: auto; }
+
+.gesture-calibration__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.gesture-calibration__feedback {
+  flex: 1 1 155px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.gesture-calibration__feedback p { margin: 0; }
+
+.gesture-calibration__feedback progress {
+  display: block;
+  width: 60px;
+  height: 3px;
+  margin-block-start: 4px;
+  appearance: none;
+  overflow: hidden;
+  border: 0;
+  border-radius: 99px;
+}
+
+.gesture-calibration__feedback progress::-webkit-progress-bar { background: var(--track); }
+.gesture-calibration__feedback progress::-webkit-progress-value { background: var(--accent-ink); }
+
+.gesture-calibration__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.gesture-calibration__actions .reset-button { min-height: 34px; margin: 0; }
+
+.gesture-calibration__secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--secondary);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.gesture-calibration__secondary:hover:not(:disabled) { background: var(--surface-hover); color: var(--theme-ink); }
+.gesture-calibration [role='alert'] { margin: 0; color: var(--error); font-size: 12px; }

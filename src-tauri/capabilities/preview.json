@@ -1,6 +1,6 @@
 {
   "identifier": "spacebar-preview",
-  "description": "Listen for native preview and dock effects updates",
-  "windows": ["preview", "widget-popup", "dock-effects"],
+  "description": "Listen for native preview, dock effects, and gesture cursor updates",
+  "windows": ["preview", "widget-popup", "dock-effects", "gesture-cursor"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

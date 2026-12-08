@@ -1,0 +1,15 @@
+html[data-surface='gesture-cursor'],
+html[data-surface='gesture-cursor'] body {
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+
+.gesture-cursor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform;
+}

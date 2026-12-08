@@ -5,6 +5,9 @@ src-tauri/gen/schemas/
 src-tauri/logs/
 .toolchain/
 .cache/
+/.venv/
+__pycache__/
+/scripts/hand_landmarker.task
 releases/
 .idea/
 *.key

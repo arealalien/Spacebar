@@ -15,6 +15,8 @@ mod dock_session;
 #[cfg(windows)]
 mod dock_visibility;
 #[cfg(windows)]
+mod gestures;
+#[cfg(windows)]
 mod image_editor_backdrop;
 #[cfg(windows)]
 mod media;

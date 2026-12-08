@@ -8,6 +8,7 @@ import { AppIcon, appIconStyle, DockAppIcon, NotificationBadge, notificationLabe
 import { DockEffects, DockSnowCap } from './DockEffects';
 import { DockSnow } from './dockSnow';
 import { useDockAppearance } from './dockAppearance';
+import { useDockGestures, type DockGestureFocus } from './dockGestures';
 import { appMenuTarget, openDockMenu, widgetMenuTarget } from './dockMenu';
 import { middleClick } from './middleClick';
 import { preferredWidgetWidth, WidgetFace } from './WidgetFaces';
@@ -270,7 +271,7 @@ function dropTarget(body: HTMLElement, drag: WidgetDrag, vertical: boolean): Doc
   return { container: intoGroup ? group.node.dataset.dockWidget : undefined, before: before?.node.dataset.dockWidget };
 }
 
-export function Dock({ settings, apps, allApps, items, drag, preview = false, editing = false, contextOpen = false, revealed = true, notificationPulse, onSettings, onActivate, onDrop, onMoveApp, onMeasure, onError }: {
+export function Dock({ settings, apps, allApps, items, drag, preview = false, editing = false, contextOpen = false, revealed = true, notificationPulse, gestureFocus, onSettings, onActivate, onDrop, onMoveApp, onMeasure, onError }: {
   settings: Settings;
   apps: DockApp[];
   allApps: DockApp[];
@@ -281,6 +282,7 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
   contextOpen?: boolean;
   revealed?: boolean;
   notificationPulse?: NotificationPulse;
+  gestureFocus?: DockGestureFocus;
   onSettings: () => void;
   onActivate: (id: string) => void;
   onDrop?: (drag: WidgetDrag, target: DockDropTarget | undefined) => void;
@@ -308,21 +310,28 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
   const previewListener = useRef<Promise<UnlistenFn>>(undefined);
   const visible = preview ? !settings.autoHide || demoVisible : revealed;
   const resting = !visible || !!drag || editing || contextOpen;
+  const gestureIndex = !resting && gestureFocus ? apps.findIndex((app) => app.id === gestureFocus.id) : -1;
+  const gestureSelected = gestureIndex >= 0;
   const hoverIndex = apps.findIndex((app) => app.id === hover?.id);
   const activeHover = !resting && hoverIndex >= 0 && (hover?.onDock || settings.previews) ? hover : undefined;
-  const hovered = !overSettings && activeHover?.onDock ? apps[hoverIndex] : undefined;
+  const hovered = !gestureSelected && !overSettings && activeHover?.onDock ? apps[hoverIndex] : undefined;
   const hoverId = hovered?.id;
-  const windowSignature = hovered?.windows.length ? JSON.stringify(hovered.windows) : '';
+  const gesturePreview = gestureSelected && gestureFocus?.preview === true;
+  const previewApp = gesturePreview ? apps[gestureIndex] : hovered;
+  const previewId = previewApp?.id;
+  const windowSignature = previewApp?.windows.length ? JSON.stringify(previewApp.windows) : '';
   const vertical = verticalDock(settings.edge);
   const usable = available;
-  const { displayed, gear, divider, width, height, spacing, iconSize, widgetSizeFor, containerSizeFor } = dockMetrics(settings, items, apps.length, usable || Infinity);
+  const { displayed, gear, divider, width, height, spacing, iconSize, widgetSizeFor, containerSizeFor } = useMemo(
+    () => dockMetrics(settings, items, apps.length, usable || Infinity), [settings, items, apps.length, usable]);
   const zoom = displayed.some((item) => item.kind === 'apps') && settings.magnify && motionAllowed ? settings.zoom : 1;
   const room = Math.max(0, usable - width);
-  const position = activeHover && Math.max(0, Math.min(apps.length - 1, hoverIndex + activeHover.offset));
+  const position = gestureSelected ? gestureIndex + (gestureFocus?.offset ?? 0)
+    : activeHover && Math.max(0, Math.min(apps.length - 1, hoverIndex + activeHover.offset));
   const motion = magnification(apps.length, position, iconSize, zoom, settings.falloff, room, room / 2, settings.alignment);
   const playingClick = motionAllowed && visible && !resting && clickPulse?.effect === settings.appIconClickEffect ? clickPulse : undefined;
   const playingNotification = motionAllowed && !resting ? notificationPulse : undefined;
-  const expanded = !!activeHover || !!playingNotification || playingClick?.effect === 'stars' || playingClick?.effect === 'bounce';
+  const expanded = gestureSelected || !!activeHover || !!playingNotification || playingClick?.effect === 'stars' || playingClick?.effect === 'bounce';
   const notificationZoom = settings.magnify ? Math.max(1.2, settings.zoom) : 1.24;
   const hasDock = width > 0 || !!drag;
   const rowIndex = displayed.findIndex((item) => item.kind === 'apps');
@@ -350,7 +359,7 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
     }
     positions.current = current;
     priorOrder.current = order;
-  });
+  }, [apps, displayed, motionAllowed, vertical]);
 
   useEffect(() => {
     if (drag?.finished) onDrop?.(drag, !drag.cancelled && drag.inside && body.current ? dropTarget(body.current, drag, vertical) : undefined);
@@ -415,8 +424,8 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
 
   useEffect(() => {
     const listener = previewListener.current;
-    if (preview || !settings.previews || !hoverId || !windowSignature || !visible || !listener) return;
-    const button = buttons.current.get(hoverId);
+    if (preview || !settings.previews || !previewId || !windowSignature || !visible || !listener) return;
+    const button = buttons.current.get(previewId);
     const icon = button?.querySelector<HTMLElement>('.dock-icon-motion');
     const bar = body.current;
     if (!button || !icon || !bar) return;
@@ -430,27 +439,27 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
     setFailedPreviewId(undefined);
     void listener.then(() => {
       if (leaveAt !== Infinity) return false;
-      previewRequest.current = { token, appId: hoverId };
-      return invoke<boolean>('show_window_previews', { token, appId: hoverId, ...initial });
+      previewRequest.current = { token, appId: previewId };
+      return invoke<boolean>('show_window_previews', { token, appId: previewId, ...initial, ...(gesturePreview ? { gesture: true } : {}) });
     }).then((shown) => {
       if (!shown) { releasePreview(token); return; }
       opened = true;
       if (leaveAt !== Infinity) leave();
-      followPopupMotion(
+      if (!gesturePreview) followPopupMotion(
         () => previewRequest.current?.token === token && performance.now() < leaveAt && icon.isConnected && bar.isConnected ? measure() : undefined,
         (geometry) => invoke<boolean>('move_window_previews', { token, ...geometry }),
         initial,
       );
     }, () => {
       releasePreview(token);
-      if (leaveAt === Infinity) setFailedPreviewId(hoverId);
+      if (leaveAt === Infinity) setFailedPreviewId(previewId);
     });
     return () => {
       // Follow any remaining growth during the handoff, then let Windows track the preview.
-      leaveAt = performance.now() + Math.max(settings.duration, 210) + 32;
+      leaveAt = performance.now() + (gesturePreview ? 0 : Math.max(settings.duration, 210) + 32);
       if (opened) leave();
     };
-  }, [hoverId, windowSignature, settings.previews, settings.edge, settings.duration, preview, visible]);
+  }, [previewId, gesturePreview, windowSignature, settings.previews, settings.edge, settings.duration, preview, visible]);
 
   function releasePreview(token: string) {
     const request = previewRequest.current;
@@ -527,7 +536,8 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
     '--dock-tint': tint, '--icon-size': `${iconSize}px`, '--dock-gap': `${spacing}px`,
     '--dock-align': settings.alignment === 'start' ? 'flex-start' : settings.alignment === 'end' ? 'flex-end' : 'center',
     '--dock-padding': `${settings.padding}px`,
-    '--dock-duration': `${settings.duration}ms`, '--dock-offset': `${settings.offset}px`, '--end-shift': `${motion.end}px`,
+    '--dock-duration': `${gestureSelected ? Math.min(settings.duration, 100) : settings.duration}ms`,
+    '--dock-offset': `${settings.offset}px`, '--end-shift': `${motion.end}px`,
     '--dock-snow-headroom': `${snow && !preview ? Math.min(24, settings.offset) : 0}px`,
     '--surface-shift': `${(motion.end - motion.start) / 2}px`,
     '--surface-scale': width ? 1 + (motion.start + motion.end) / width : 1,
@@ -541,11 +551,13 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
         {apps.map((app, index) => {
           const { scale, shift } = motion.icons[index];
           const pulse = playingClick?.id === app.id ? playingClick : undefined;
+          const selectedByGesture = index === gestureIndex;
+          const previewingApp = gesturePreview && selectedByGesture && settings.previews && app.windows.length > 0 && failedPreviewId !== app.id;
           const insertion = target?.app?.anchor === app.id ? (target.app.before ? 'before' : 'after') : undefined;
           return (
             <AppButton key={app.id} app={app} rowId={item.id} preview={preview} editing={editing} className="dock-slot"
               aria-label={notificationLabel(app.name, app.notification, settings.notificationBadges)} data-app={app.id}
-              data-app-insertion={insertion} data-dragged={draggedApp === app.id}
+              data-app-insertion={insertion} data-dragged={draggedApp === app.id} data-gesture-selected={selectedByGesture || undefined}
               aria-keyshortcuts={onMoveApp ? (vertical ? 'Alt+ArrowUp Alt+ArrowDown' : 'Alt+ArrowLeft Alt+ArrowRight') : undefined}
               ref={(node) => { if (node) buttons.current.set(app.id, node); else buttons.current.delete(app.id); }}
               onFocus={(event) => {
@@ -568,7 +580,7 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
                 void invoke('launch_app', { id: app.id }).catch(onError))))}
               onContextMenu={preview ? undefined : (event) => openDockMenu(event, appMenuTarget(app), onError)}
               style={{ '--icon-scale': scale, '--icon-shift': `${shift}px`, '--icon-rise': `${(scale - 1) * 5}px`,
-                zIndex: pulse || playingNotification?.ids.has(app.id) ? 3 : activeHover?.id === app.id ? 2 : 1 } as CSSProperties}>
+                zIndex: pulse || playingNotification?.ids.has(app.id) ? 3 : selectedByGesture || activeHover?.id === app.id ? 2 : 1 } as CSSProperties}>
               <span className="dock-icon-motion">
                 <span className="dock-click-motion" key={pulse?.sequence ?? 0} data-click-effect={pulse?.effect}
                   style={pulse && { '--app-click-time': `${pulse.duration}ms`, '--app-squish-time': `${pulse.squishDuration}ms` } as CSSProperties}>
@@ -581,7 +593,7 @@ export function Dock({ settings, apps, allApps, items, drag, preview = false, ed
                 </span>
               </span>
               {settings.indicators && app.windows.length > 0 && <span className={`running-dot ${app.active ? 'active' : ''}`} />}
-              {hoverId === app.id && settings.names && (!settings.previews || !app.windows.length || failedPreviewId === app.id) && <span className="dock-tooltip">{app.name}</span>}
+              {settings.names && ((selectedByGesture && !previewingApp) || (hoverId === app.id && (!settings.previews || !app.windows.length || failedPreviewId === app.id))) && <span className="dock-tooltip">{app.name}</span>}
               {preview && settings.previews && app.windows.length > 0 && (
                 <span className="sample-preview-group" data-open={visible && hoverId === app.id} aria-hidden="true">
                   {app.windows.map((window) => <span key={window.id} className="sample-thumbnail"><span>{window.title}</span><span className={`thumbnail-canvas ${app.id}`}><AppIcon app={app} /></span></span>)}
@@ -682,6 +694,11 @@ export function DesktopDock() {
   const count = hasAppRow ? visibleApps.length : 0;
   const { width: layoutWidth, iconSize: layoutIconSize } = dockMetrics(settings, items, count);
   const notify = settings.notificationBounce && hasAppRow && !drag && !editing && !contextOpen;
+  const gestureFocus = useDockGestures({
+    apps: visibleApps, edge: settings.edge, revealed,
+    interactive: ready && widgetsReady && count > 0 && !drag && !editing && !contextOpen,
+    activate: (id) => void invoke('activate_gesture_app', { id }).catch(reportError),
+  });
 
   useEffect(() => {
     const previous = previousNotificationApps.current;
@@ -777,7 +794,7 @@ export function DesktopDock() {
   return <>
     {(error || appError || placementError) && <p className="dock-error" role="alert">{error || appError || placementError}</p>}
     <Dock settings={settings} apps={visibleApps} allApps={apps} items={items} drag={drag} editing={editing} contextOpen={contextOpen} revealed={revealed}
-      notificationPulse={notify ? notificationPulse : undefined} onSettings={() => void invoke('open_settings').catch(reportError)}
+      notificationPulse={notify ? notificationPulse : undefined} gestureFocus={gestureFocus} onSettings={() => void invoke('open_settings').catch(reportError)}
       onActivate={(id) => void invoke('activate_app', { id, toggle: true }).catch(reportError)}
       onDrop={finishDrop} onMoveApp={moveApp} onMeasure={setLayoutHeight} onError={reportError} />
   </>;

@@ -1,0 +1,63 @@
+.gesture-camera-preview {
+  margin: 0;
+  padding-block: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.gesture-camera-preview__view {
+  overflow: hidden;
+  border-radius: 12px;
+  background: #141420;
+  box-shadow: 0 0 0 1px var(--line);
+  color: #aea9c6;
+}
+
+.gesture-camera-preview__view:has(> svg) {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 4 / 3;
+}
+
+.gesture-camera-preview__view canvas {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+}
+
+.gesture-camera-preview__status {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  row-gap: 7px;
+  align-items: baseline;
+  margin-block-start: 11px;
+  font-size: 12px;
+}
+
+.gesture-camera-preview__label {
+  color: var(--theme-ink);
+  font-weight: 680;
+}
+
+.gesture-camera-preview__detail,
+.gesture-camera-preview__orientation {
+  color: var(--secondary);
+  line-height: 1.4;
+}
+
+.gesture-camera-preview__detail { margin-top: 3px; }
+.gesture-camera-preview__orientation { font-size: 11px; }
+
+.gesture-camera-preview__progress {
+  grid-column: 1 / -1;
+  inline-size: 100%;
+  block-size: 4px;
+  appearance: none;
+  border: 0;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--surface-raised);
+}
+
+.gesture-camera-preview__progress::-webkit-progress-bar { background: var(--surface-raised); }
+.gesture-camera-preview__progress::-webkit-progress-value { background: var(--accent-ink); }
